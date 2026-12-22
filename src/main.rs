@@ -5,6 +5,7 @@ mod app;
 mod auth;
 #[cfg(windows)]
 mod install;
+mod minimal;
 mod model;
 mod signin;
 mod store;

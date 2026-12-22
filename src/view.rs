@@ -1,5 +1,6 @@
 //! What the screens look like. Colours and layout follow the design canvas.
-use crate::app::{App, DAILY_UNITS, FULL, Field, HOLD, Message, SMALL, Screen, Tab, Update, is_today, length};
+use crate::app::{App, DAILY_UNITS, FULL, Field, HOLD, Look, Message, SMALL, Screen, Tab, Update, is_today, length};
+use crate::minimal;
 use crate::model::{Action, Chat, Platform, State};
 use crate::store::Logged;
 use crate::update::VERSION;
@@ -8,25 +9,28 @@ use iced::{Border, Center, Color, Element, Fill, Font, Padding, Theme, color, fo
 
 pub const REGULAR: Font = Font::with_name("Atkinson Hyperlegible Next");
 pub const BOLD: Font = Font { weight: font::Weight::Bold, ..REGULAR };
-const GROUND: Color = color!(0x151517);
-const PANEL: Color = color!(0x1c1c1f);
-const RAISED: Color = color!(0x28282c);
+pub const GROUND: Color = color!(0x151517);
+pub const PANEL: Color = color!(0x1c1c1f);
+pub const RAISED: Color = color!(0x28282c);
 const CONTROL: Color = color!(0x2d2d32);
-const EDGE: Color = color!(0x38383d);
+pub const EDGE: Color = color!(0x38383d);
 const LINE: Color = color!(0x4c4c53);
-const TEXT: Color = color!(0xececee);
-const MUTED: Color = color!(0xababb3);
-const ACCENT: Color = color!(0x66b5ff);
+pub const TEXT: Color = color!(0xececee);
+pub const MUTED: Color = color!(0xababb3);
+pub const ACCENT: Color = color!(0x66b5ff);
 const ON_ACCENT: Color = color!(0x071a2c);
 const LIVE: Color = color!(0xff3b45);
-const NOTICE: Color = color!(0xf0c063);
+pub const NOTICE: Color = color!(0xf0c063);
 
-type El<'a> = Element<'a, Message>;
+pub type El<'a> = Element<'a, Message>;
 
-fn tint(p: Platform) -> Color { match p { Platform::Twitch => color!(0xbda4ff), Platform::YouTube => color!(0xff9d97) } }
+pub fn short(p: Platform) -> &'static str { match p { Platform::Twitch => "TW", Platform::YouTube => "YT" } }
+/// Keeps a name and what was said in that order when both are Arabic or Hebrew. Without it they swap places.
+pub const LTR: char = '\u{200e}';
+pub fn tint(p: Platform) -> Color { match p { Platform::Twitch => color!(0xbda4ff), Platform::YouTube => color!(0xff9d97) } }
 
 pub fn view(app: &App) -> El<'_> {
-    let screen = match app.screen { Screen::Connections => connections(app), Screen::Chat => chat_screen(app) };
+    let screen = match app.screen { Screen::Settings => settings(app), Screen::Chat if app.look == Look::Minimal => minimal::chat_screen(app), Screen::Chat => chat_screen(app) };
     container(screen).width(Fill).height(Fill).style(|_| container::background(GROUND).color(TEXT)).into()
 }
 
@@ -35,10 +39,11 @@ pub fn view(app: &App) -> El<'_> {
 fn chat_screen(app: &App) -> El<'_> {
     // Warnings go above the chat, which hangs from the bottom: rows must not move under the pointer.
     let mut left = column![];
-    for p in Platform::ALL { if let Some(bar) = trouble(app, p) { left = left.push(bar); } }
-    if let Some(bar) = failed(app) { left = left.push(bar); }
-    let left = left.push(list(app)).push(status(app)).push(composer(app)).width(Fill).height(Fill);
-    let body: El<'_> = if app.is_small() { left.into() } else { row![left, person(app)].into() };
+    // The small window's bar has no room for it.
+    if app.is_small() && has_update(app) { left = left.push(container(update(app)).padding([6, 14])); }
+    for p in Platform::ALL { left = left.push(trouble(app, p, tool)); }
+    let left = left.push(failed(app, tool)).push(list(app, line)).push(status(app)).push(composer(app)).width(Fill).height(Fill);
+    let body: El<'_> = if app.is_small() { left.into() } else { row![left, person(app, None)].into() };
     column![header(app), container(body).height(Fill)].into()
 }
 
@@ -53,16 +58,18 @@ fn header(app: &App) -> El<'_> {
         bar = bar.push(button(label).padding(if small { [8, 4] } else { [8, 12] }).style(if small { bare } else { control }).on_press(Message::ToggleShow(p)));
     }
     bar = bar.push(space().width(Fill));
-    if matches!(app.update, Update::Ready(_) | Update::Installing(_)) { bar = bar.push(update(app)); }
     if !small {
+        if has_update(app) { bar = bar.push(update(app)); }
         if let Some(find) = &app.find { bar = bar.push(input("Name or text", find).id("find").on_input(Message::Find).width(220)); }
         bar = bar.push(tool(if app.find.is_some() { "Close" } else { "Find" }, Message::ToggleFind));
     }
     bar = bar.push(toggler(app.pinned).label(if small { "Top" } else { "Stay on top" }).text_size(15).size(22).spacing(8).on_toggle(|_| Message::TogglePin).style(switch));
     if small { bar = bar.push(tool("Full", Message::Resize(FULL))); }
-    else { bar = bar.push(tool("Connections", Message::Open(Screen::Connections))).push(tool("Small window", Message::Resize(SMALL))); }
+    else { bar = bar.push(tool("Settings", Message::Open(Screen::Settings))).push(tool("Small window", Message::Resize(SMALL))); }
     container(bar).padding(if small { [8, 10] } else { [10, 16] }).width(Fill).style(|_| container::background(PANEL)).into()
 }
+
+fn has_update(app: &App) -> bool { matches!(app.update, Update::Ready(_) | Update::Installing(_)) }
 
 /// The button when there is something to get, or what is going on.
 fn update(app: &App) -> El<'_> {
@@ -73,14 +80,13 @@ fn update(app: &App) -> El<'_> {
         Update::Newest => quiet("This is the newest version.".into()),
         Update::Installing(_) => quiet("Updating.".into()),
         Update::Ready(new) => {
-            let label = if app.is_small() && app.screen == Screen::Chat { "Update".into() } else { format!("Update to {}", new.version) };
-            button(text(label).font(BOLD).size(15)).padding([8, 12]).style(primary).on_press(Message::Update).into()
+            button(text(format!("Update to {}", new.version)).font(BOLD).size(15)).padding([8, 12]).style(primary).on_press(Message::Update).into()
         }
     }
 }
 
 /// A red dot means live, amber means trouble, and a grey ring means nothing is running.
-fn dot<'a>(state: State) -> El<'a> {
+pub fn dot<'a>(state: State) -> El<'a> {
     let (fill, edge) = match state {
         State::Live => (LIVE, LIVE),
         State::Connecting | State::Problem => (NOTICE, NOTICE),
@@ -89,15 +95,18 @@ fn dot<'a>(state: State) -> El<'a> {
     container(space().width(9).height(9)).style(move |_| container::background(fill).border(Border { color: edge, width: 1.5, radius: 4.5.into() })).into()
 }
 
-/// Shown above the message box when a chat needs attention.
-fn trouble(app: &App, p: Platform) -> Option<El<'_>> {
+/// A button in the style of the look it is for.
+pub type Tool = for<'a> fn(&'a str, Message) -> El<'a>;
+
+/// Shown above the chat when a platform needs attention.
+pub fn trouble(app: &App, p: Platform, tool: Tool) -> Option<El<'_>> {
     let link = app.link(p);
     if link.hidden || matches!(link.state, State::Live | State::Offline | State::Waiting) || link.detail.is_empty() { return None; }
     let words = text(format!("{}: {}", p.name(), link.detail)).size(14).color(NOTICE).width(Fill);
-    Some(container(row![words, tool("Connections", Message::Open(Screen::Connections))].spacing(10).align_y(Center)).padding([6, 14]).width(Fill).style(|_| container::background(PANEL)).into())
+    Some(container(row![words, tool("Settings", Message::Open(Screen::Settings))].spacing(10).align_y(Center)).padding([6, 14]).width(Fill).style(|_| container::background(PANEL)).into())
 }
 
-fn list(app: &App) -> El<'_> {
+pub fn list<'a>(app: &'a App, line: fn(&'a App, &'a Chat) -> El<'a>) -> El<'a> {
     let rows = Column::with_children(app.rows().map(|c| line(app, c))).width(Fill).padding([6, 0]);
     let empty = app.rows().next().is_none();
     let inner: El<'_> = if empty {
@@ -110,10 +119,10 @@ fn list(app: &App) -> El<'_> {
 
 /// The small window has no room for a time column, so there the time goes on the same line.
 fn words<'a>(c: &'a Chat, name: Color, with_time: bool) -> El<'a> {
-    let time = if with_time { format!("{}  ", clock(c.ts)) } else { String::new() };
+    let time = if with_time { format!("{LTR}{}  ", clock(c.ts)) } else { LTR.to_string() };
     rich_text::<(), Message, Theme, iced::Renderer>([
         span(time).size(14).color(MUTED),
-        span(&*c.user_name).font(BOLD).color(name), span("  "),
+        span(&*c.user_name).font(BOLD).color(name), span(format!("  {LTR}")),
         span(&*c.text).color(if c.deleted { MUTED } else { TEXT }).strikethrough(c.deleted),
     ]).size(16).width(Fill).into()
 }
@@ -122,27 +131,30 @@ fn line<'a>(app: &'a App, c: &'a Chat) -> El<'a> {
     let small = app.is_small();
     let open = app.selected.as_ref().is_some_and(|s| (s.platform, &s.id) == (c.platform, &c.id));
     let content: El<'_> = if small { words(c, tint(c.platform), true) } else {
-        let tag = match c.platform { Platform::Twitch => "TW", Platform::YouTube => "YT" };
-        row![text(clock(c.ts)).size(14).color(MUTED).width(44), text(tag).font(BOLD).size(14).color(tint(c.platform)).width(28), words(c, Color::WHITE, false)].spacing(8).align_y(Center).into()
+        row![text(clock(c.ts)).size(14).color(MUTED).width(44), text(short(c.platform)).font(BOLD).size(14).color(tint(c.platform)).width(28), words(c, Color::WHITE, false)].spacing(8).align_y(Center).into()
     };
-    let line = button(content).width(Fill).padding(if small { [6, 14] } else { [6, 16] }).style(move |_, status| button::Style {
-        background: match status { _ if open => Some(RAISED.into()), button::Status::Hovered => Some(color!(0x202024).into()), _ => None },
-        text_color: TEXT, ..button::Style::default()
-    }).on_press(Message::Select((c.platform, c.id.clone())));
+    let line = button(content).width(Fill).padding(if small { [6, 14] } else { [6, 16] }).style(message(open)).on_press(Message::Select((c.platform, c.id.clone())));
     if !(open && small) { return line.into(); }
     let tools = row![delete(c), action("10 min", timeout(c, 600)), container(ban(app)).width(Fill)].spacing(8);
     container(column![line, container(tools).padding(Padding { top: 4.0, right: 14.0, bottom: 12.0, left: 14.0 })]).style(|_| container::background(RAISED)).into()
 }
 
-fn timeout(c: &Chat, seconds: u32) -> Message { Message::Act(Action::Timeout { user_id: c.user_id.clone(), user_name: c.user_name.clone(), seconds }) }
-fn action<'a>(label: &'a str, message: Message) -> El<'a> { button(text(label).width(Fill).center()).width(Fill).padding(11).style(control).on_press(message).into() }
-fn delete<'a>(c: &Chat) -> El<'a> {
+pub fn message(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: match status { _ if open => Some(RAISED.into()), button::Status::Hovered => Some(color!(0x202024).into()), _ => None },
+        text_color: TEXT, ..button::Style::default()
+    }
+}
+
+pub fn timeout(c: &Chat, seconds: u32) -> Message { Message::Act(Action::Timeout { user_id: c.user_id.clone(), user_name: c.user_name.clone(), seconds }) }
+pub fn action<'a>(label: &'a str, message: Message) -> El<'a> { button(text(label).width(Fill).center()).width(Fill).padding(11).style(control).on_press(message).into() }
+pub fn delete<'a>(c: &Chat) -> El<'a> {
     let label = if c.deleted { "Deleted" } else { "Delete" };
     button(text(label).width(Fill).center()).width(Fill).padding(11).style(control).on_press_maybe((!c.deleted).then(|| Message::Act(Action::Delete { message: c.clone() }))).into()
 }
 
 /// Fills while it is held, and bans only when it is full.
-fn ban(app: &App) -> El<'_> {
+pub fn ban(app: &App) -> El<'_> {
     let held = app.hold.map_or(0.0, |at| at.elapsed().as_secs_f32() / HOLD.as_secs_f32());
     let label = if app.hold.is_some() { "Keep holding" } else { "Hold to ban" };
     mouse_area(stack![
@@ -153,17 +165,22 @@ fn ban(app: &App) -> El<'_> {
     ]).on_press(Message::HoldStart).on_release(Message::HoldEnd).on_exit(Message::HoldEnd).into()
 }
 
-fn status(app: &App) -> El<'_> {
-    let (words, tone) = match (app.waiting.len(), &app.said) {
+/// What just happened, and whether it needs attention.
+pub fn news(app: &App) -> (String, Color) {
+    match (app.waiting.len(), &app.said) {
         (_, (said, true)) => (said.clone(), NOTICE),
         (0, (said, false)) => (said.clone(), MUTED),
         (1, _) => ("1 new message waiting".into(), MUTED),
         (n, _) => (format!("{n} new messages waiting"), MUTED),
-    };
+    }
+}
+
+fn status(app: &App) -> El<'_> {
+    let (words, tone) = news(app);
     container(text(words).size(14).color(tone)).padding([6, 16]).width(Fill).style(|_| container::background(GROUND)).into()
 }
 
-fn failed(app: &App) -> Option<El<'_>> {
+pub fn failed(app: &App, tool: Tool) -> Option<El<'_>> {
     if app.failed.is_empty() { return None; }
     let all = Column::with_children(app.failed.iter().rev().take(4).map(|f| text(f).color(NOTICE).into())).spacing(4).width(Fill);
     Some(container(row![all, tool("Dismiss", Message::Dismiss)].spacing(10).align_y(Center)).padding([6, 16]).width(Fill).into())
@@ -175,7 +192,7 @@ fn composer(app: &App) -> El<'_> {
     let mut bar = row![].spacing(8).align_y(Center);
     for p in Platform::ALL.into_iter().filter(|p| app.can_send(*p)) {
         let on = app.link(p).target;
-        let name = if app.is_small() { if p == Platform::Twitch { "TW" } else { "YT" } } else { p.name() };
+        let name = if app.is_small() { short(p) } else { p.name() };
         bar = bar.push(button(text(name).font(BOLD).size(14)).padding([11, 12]).style(chosen(on)).on_press(Message::ToggleTarget(p)));
     }
     let mut field = input(hint, &app.draft);
@@ -186,13 +203,15 @@ fn composer(app: &App) -> El<'_> {
 
 // ---- one person ----
 
-fn person(app: &App) -> El<'_> {
+/// `close` is for where it lies on top of the chat.
+pub fn person(app: &App, close: Option<Tool>) -> El<'_> {
     let inner: El<'_> = match &app.selected {
         None => container(text("Pick a message to see who wrote it.").color(MUTED)).center(Fill).into(),
         Some(c) => {
             let mut about = row![text(c.platform.name()).font(BOLD).color(tint(c.platform))].spacing(8);
             for role in &c.roles { about = about.push(text(role).color(MUTED)); }
-            let mut top = column![text(&*c.user_name).font(BOLD).size(26), about].spacing(2);
+            let close = close.map(|tool| tool("Close", Message::Select((c.platform, c.id.clone()))));
+            let mut top = column![row![text(&*c.user_name).font(BOLD).size(26).width(Fill)].push(close), about].spacing(2);
             if let Some(r) = &app.person.restriction { top = top.push(text(restricted(r)).font(BOLD).color(NOTICE)); }
             let quote = container(text(&*c.text).color(if c.deleted { MUTED } else { TEXT })).padding([10, 12]).width(Fill).style(|_| container::background(RAISED).border(Border { radius: 6.into(), ..Border::default() }));
             let times = row([(60, "1 min"), (600, "10 min"), (3600, "1 hour"), (86_400, "24 h")].map(|(s, label)| action(label, timeout(c, s)))).spacing(8);
@@ -246,15 +265,19 @@ fn actions(app: &App) -> El<'_> {
     })).spacing(12).into()
 }
 
-// ---- connections ----
+// ---- settings ----
 
-fn connections(app: &App) -> El<'_> {
+fn settings(app: &App) -> El<'_> {
     let first = app.is_first_open();
-    let title = row![image(app.icon.clone()).width(34).height(34), text(if first { "Modarr" } else { "Connections" }).font(BOLD).size(28)].spacing(12).align_y(Center);
+    let title = row![image(app.icon.clone()).width(34).height(34), text(if first { "Modarr" } else { "Settings" }).font(BOLD).size(28)].spacing(12).align_y(Center);
     let install = app.can_install.then(|| container(row![
         column![text("Install Modarr on this PC").font(BOLD), text("Gives it a folder of its own and adds it to Windows Search and the Start menu.").size(14).color(MUTED)].spacing(4).width(Fill),
         button(text("Install").font(BOLD)).padding([11, 18]).style(control).on_press(Message::Install),
     ].spacing(12).align_y(Center)).padding(16).style(|_| container::background(PANEL).border(Border { color: LINE, width: 1.0, radius: 8.into() })));
+    let looks = row(Look::ALL.map(|look| button(text(look.name()).font(BOLD).size(15)).padding([9, 18]).style(segment(app.look == look)).on_press(Message::Look(look)).into()));
+    let looks = container(looks).padding(4).style(|_| container::background(PANEL).border(Border { radius: 8.into(), ..Border::default() }));
+    let what = match app.look { Look::Minimal => "Just the chat, close together. Pick a message to see who wrote it.", Look::Classic => "More room, larger text, and a panel beside the chat." };
+    let theme = row![column![text("Theme").font(BOLD), text(what).size(14).color(MUTED)].spacing(4).width(Fill), looks].spacing(12).align_y(Center);
     let done = button(text(if first { "Open chat" } else { "Done" }).font(BOLD)).padding([12, 24]).style(primary).on_press(Message::Open(Screen::Chat));
     let left = DAILY_UNITS.saturating_sub(app.units) / 200;
     let youtube = section(app, Platform::YouTube, "youtube.com/@name", Field::YouTubeChannel, &app.fields.youtube,
@@ -277,7 +300,7 @@ fn connections(app: &App) -> El<'_> {
     let twitch = section(app, Platform::Twitch, "Channel name", Field::TwitchChannel, &app.fields.twitch, if app.link(Platform::Twitch).account.is_some() { String::new() } else { "Sign in to read and moderate Twitch chat.".into() });
     let rule = || container(space().width(Fill).height(1)).style(|_| container::background(EDGE));
     let about = row![text(format!("Modarr {VERSION}")).color(MUTED), space().width(Fill), update(app)].align_y(Center);
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app)).push(install).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(theme).push(rule()).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 
@@ -305,7 +328,7 @@ fn labelled<'a>(label: &'a str, field: El<'a>) -> El<'a> { column![text(label).s
 // ---- small pieces ----
 
 fn local(ts: i64) -> chrono::DateTime<chrono::Local> { chrono::DateTime::from_timestamp_millis(ts).unwrap_or_default().into() }
-fn clock(ts: i64) -> String { local(ts).format("%H:%M").to_string() }
+pub fn clock(ts: i64) -> String { local(ts).format("%H:%M").to_string() }
 fn when(ts: i64) -> String { if is_today(ts) { clock(ts) } else { local(ts).format("%b %-d %H:%M").to_string() } }
 
 fn input<'a>(hint: &str, value: &str) -> text_input::TextInput<'a, Message> {
@@ -320,17 +343,17 @@ fn control(_: &Theme, status: button::Status) -> button::Style {
     let (edge, words) = match status { button::Status::Hovered => (MUTED, TEXT), button::Status::Disabled => (EDGE, MUTED), _ => (LINE, TEXT) };
     button::Style { background: Some(CONTROL.into()), text_color: words, border: Border { color: edge, width: 1.0, radius: 6.into() }, ..button::Style::default() }
 }
-fn bare(_: &Theme, status: button::Status) -> button::Style {
+pub fn bare(_: &Theme, status: button::Status) -> button::Style {
     button::Style { background: (status == button::Status::Hovered).then(|| RAISED.into()), text_color: TEXT, border: Border { radius: 6.into(), ..Border::default() }, ..button::Style::default() }
 }
-fn primary(_: &Theme, status: button::Status) -> button::Style {
+pub fn primary(_: &Theme, status: button::Status) -> button::Style {
     let (fill, words) = match status { button::Status::Hovered => (color!(0x8cc7ff), ON_ACCENT), button::Status::Disabled => (CONTROL, MUTED), _ => (ACCENT, ON_ACCENT) };
     button::Style { background: Some(fill.into()), text_color: words, border: Border { radius: 6.into(), ..Border::default() }, ..button::Style::default() }
 }
 fn chosen(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| if on { button::Style { background: Some(color!(0x1d3247).into()), text_color: Color::WHITE, border: Border { color: ACCENT, width: 1.0, radius: 6.into() }, ..button::Style::default() } } else { button::Style { text_color: MUTED, ..control(theme, status) } }
 }
-fn segment(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn segment(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| button::Style { background: on.then(|| EDGE.into()), text_color: if on { Color::WHITE } else { MUTED }, ..bare(theme, status) }
 }
 fn switch(theme: &Theme, status: toggler::Status) -> toggler::Style {

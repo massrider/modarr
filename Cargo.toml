@@ -1,6 +1,6 @@
 [package]
 name = "modarr-desktop"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "Moderate Twitch and YouTube live chat from one window"
 repository = "https://github.com/massrider/modarr"
@@ -8,9 +8,10 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
-iced = { version = "=0.14.0", features = ["tokio", "image-without-codecs"] }
+# Draws without the graphics card: a chat needs little, and that code was over half of the .exe.
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "crisp", "tokio", "image-without-codecs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "charset"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -27,9 +28,27 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+# For the tests, and for trying the app here.
+[target.'cfg(not(windows))'.dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["x11"] }
+
 [dev-dependencies]
 iced_test = "=0.14.0"
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = true
+
+# What puts text on the screen stays fast.
+[profile.release.package.tiny-skia]
+opt-level = 3
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+[profile.release.package.iced_tiny_skia]
+opt-level = 3
+[profile.release.package.cosmic-text]
+opt-level = 3
+[profile.release.package.swash]
+opt-level = 3

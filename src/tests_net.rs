@@ -111,7 +111,7 @@ async fn youtube_reads_every_message_and_spends_units_only_on_actions() {
     let (tx, mut events) = mpsc::channel(20);
     let job = tokio::spawn(yt.clone().watch(tx));
     assert_eq!(next(&mut events).await, Event::Spent(1));
-    let message = Chat { platform: Platform::YouTube, id: id.clone(), user_id: "UC1".into(), user_name: "@ann".into(), roles: vec!["mod".into(), "member".into()],
+    let message = Chat { platform: Platform::YouTube, id: id.clone(), user_id: "UC1".into(), user_name: "@ann".into(), color: None, roles: vec!["mod".into(), "member".into()],
         text: "hello 🔥:wave:".into(), ts: 1_798_000_000_500, deleted: false };
     assert_eq!(next(&mut events).await, Event::Said(message.clone()));
     assert_eq!(next(&mut events).await, Event::Status { platform: Platform::YouTube, state: State::Live, detail: "Stream".into() });
@@ -230,7 +230,7 @@ async fn tell(socket: &mut Server, kind: &str, payload: Value, about: &str) {
     socket.send(Frame::Text(text.into())).await.unwrap();
 }
 async fn chat(socket: &mut Server, id: &str) {
-    tell(socket, "notification", json!({ "event": { "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "message": { "text": "hi" },
+    tell(socket, "notification", json!({ "event": { "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "color": "#1E90FF", "message": { "text": "hi" },
         "badges": [{ "set_id": "moderator" }, { "set_id": "lead_moderator" }] } }), "channel.chat.message").await;
 }
 fn id_of(event: Event) -> String { match event { Event::Said(c) => c.id, other => panic!("expected a message, got {other:?}") } }
@@ -247,7 +247,7 @@ async fn twitch_reads_chat_and_sends_correct_requests() {
     assert_eq!(subscriptions[0].json()["condition"], json!({ "broadcaster_user_id": "1", "user_id": "99" }));
     chat(&mut socket, "m1").await;
     let Event::Said(message) = next(&mut events).await else { panic!() };
-    assert_eq!((&*message.id, message.roles.clone(), message.ts), ("m1", vec!["mod".to_owned()], 1_797_933_600_123));
+    assert_eq!((&*message.id, message.color, message.roles.clone(), message.ts), ("m1", Some([0x1e, 0x90, 0xff]), vec!["mod".to_owned()], 1_797_933_600_123));
 
     tw.act(&Action::Delete { message }).await.unwrap();
     let delete = &fake.all("DELETE /moderation/chat")[0];

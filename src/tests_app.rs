@@ -1,5 +1,5 @@
 //! Tests that click through the real screens. Nothing here reaches a platform.
-use crate::app::{App, FULL, Field, HOLD, Message, SMALL, Screen, Tab};
+use crate::app::{App, FULL, Field, HOLD, Look, Message, SMALL, Screen, Tab};
 use crate::auth::{MemoryVault, Tokens, Vault};
 use crate::model::{Action, Chat, Event, Failure, Platform, State};
 use crate::store::{Room, Store, now};
@@ -9,7 +9,7 @@ use iced_test::Simulator;
 use std::{sync::Arc, time::Instant};
 
 fn chat(id: &str, platform: Platform, user: &str, text: &str) -> Chat {
-    Chat { platform, id: id.into(), user_id: format!("id-{user}"), user_name: user.into(), roles: vec![], text: text.into(), ts: now() - 60_000 + id.bytes().map(i64::from).sum::<i64>(), deleted: false }
+    Chat { platform, id: id.into(), user_id: format!("id-{user}"), user_name: user.into(), color: None, roles: vec![], text: text.into(), ts: now() - 60_000 + id.bytes().map(i64::from).sum::<i64>(), deleted: false }
 }
 fn settings() -> iced::Settings { iced::Settings { default_font: REGULAR, fonts: crate::FONTS.map(Into::into).to_vec(), ..iced::Settings::default() } }
 
@@ -29,6 +29,10 @@ fn app(size: Size) -> App {
         net(&mut a, Event::Said(chat(id, p, user, text)));
     }
     a
+}
+/// The same thing in both themes and both window sizes.
+fn everywhere() -> impl Iterator<Item = App> {
+    Look::ALL.into_iter().flat_map(|look| [SMALL, FULL].map(|size| { let mut a = app(size); let _ = a.update(Message::Look(look)); a }))
 }
 fn net(a: &mut App, event: Event) {
     let platform = match &event { Event::Said(c) => c.platform, Event::Deleted { platform, .. } | Event::UserCleared { platform, .. } | Event::Status { platform, .. } | Event::ChatCleared(platform) => *platform, Event::Spent(_) => Platform::YouTube };
@@ -71,8 +75,7 @@ fn the_small_window_holds_still_while_its_buttons_are_open_but_the_full_one_keep
 
 #[test]
 fn delete_hits_only_that_message_and_comes_back_if_refused() {
-    for size in [SMALL, FULL] {
-        let mut a = app(size);
+    for mut a in everywhere() {
         select(&mut a, Platform::Twitch, "a");
         click(&mut a, "Delete");
         assert_eq!(struck(&a), ["a"]);
@@ -101,8 +104,7 @@ fn a_timeout_hits_everything_from_that_person_and_nobody_else() {
 
 #[test]
 fn a_short_press_never_bans() {
-    for size in [SMALL, FULL] {
-        let mut a = app(size);
+    for mut a in everywhere() {
         select(&mut a, Platform::Twitch, "c");
         click(&mut a, "Hold to ban");
         let _ = a.update(Message::Frame);
@@ -215,6 +217,7 @@ fn notes_are_kept_per_person() {
 
 #[test]
 fn hiding_and_finding_narrow_the_chat() {
+    for mut a in everywhere() { click(&mut a, "Twitch"); assert_eq!(a.rows().count(), 3); }
     let mut a = app(FULL);
     click(&mut a, "Twitch");
     // The name is also a send button further down; the first one is the header's.
@@ -225,9 +228,9 @@ fn hiding_and_finding_narrow_the_chat() {
 }
 
 #[test]
-fn the_first_open_starts_on_connections() {
+fn the_first_open_starts_in_the_settings() {
     let mut a = App::new(Store::in_memory(), Arc::new(MemoryVault::default()), None);
-    assert_eq!(a.screen, Screen::Connections);
+    assert_eq!(a.screen, Screen::Settings);
     assert!(screen(&a).find("Sign in to Twitch").is_ok());
     assert!(a.fields.twitch.is_empty() && a.fields.youtube.is_empty() && a.fields.google_id.is_empty() && a.fields.twitch_id.is_empty(), "nobody's details are built in");
     // Without an ID nothing may be asked, and no page opens.
@@ -239,7 +242,7 @@ fn the_first_open_starts_on_connections() {
     click(&mut a, "Open chat");
     assert_eq!(a.screen, Screen::Chat);
     assert!(screen(&a).find("Twitch: Enter the client ID of your Twitch app.").is_ok());
-    let _ = a.update(Message::Open(Screen::Connections));
+    let _ = a.update(Message::Open(Screen::Settings));
     let _ = a.update(Message::Edit(Field::TwitchId, " cid ".into()));
     click(&mut a, "Done");
     assert!(screen(&a).find("Twitch: Sign in to read Twitch chat.").is_ok());
@@ -248,9 +251,8 @@ fn the_first_open_starts_on_connections() {
 
 #[test]
 fn the_update_button_shows_only_when_there_is_something_to_get() {
-    for size in [SMALL, FULL] {
-        let mut a = app(size);
-        let label = if size == SMALL { "Update" } else { "Update to 99.0.0" };
+    for mut a in everywhere() {
+        let label = if a.look == Look::Minimal { "Update" } else { "Update to 99.0.0" };
         let _ = a.update(Message::Newest(false, Err(Failure::new("offline"))));
         assert!(screen(&a).find(label).is_err() && a.failed.is_empty(), "a check nobody asked for fails quietly");
         let _ = a.update(Message::Newest(false, Ok(None)));
@@ -269,16 +271,25 @@ fn the_update_button_shows_only_when_there_is_something_to_get() {
 fn look() {
     // An image that is already there would be compared instead of replaced.
     let save = |name: &str, a: &App| { let _ = std::fs::remove_file(format!("target/look-{name}-tiny-skia.png")); assert!(screen(a).snapshot(&Theme::Dark).unwrap().matches_image(format!("target/look-{name}.png")).unwrap()); };
+    for look in Look::ALL {
+        let mut a = app(FULL);
+        let _ = a.update(Message::Look(look));
+        save(&format!("{}-full", look.name()), &a);
+        select(&mut a, Platform::Twitch, "a");
+        a.hold = Instant::now().checked_sub(HOLD / 2);
+        save(&format!("{}-picked", look.name()), &a);
+        let mut a = app(Size::new(380.0, 500.0));
+        let _ = a.update(Message::Look(look));
+        select(&mut a, Platform::Twitch, "c");
+        let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
+        let _ = a.update(Message::Find(String::new()));
+        net(&mut a, Event::Status { platform: Platform::YouTube, state: State::Connecting, detail: "Trying again.".into() });
+        save(&format!("{}-small", look.name()), &a);
+    }
     let mut a = app(FULL);
-    select(&mut a, Platform::Twitch, "a");
-    a.hold = Instant::now().checked_sub(HOLD / 2);
-    save("full", &a);
-    let mut a = app(SMALL);
-    select(&mut a, Platform::Twitch, "c");
-    save("small", &a);
     a.size = Size::new(1000.0, 780.0);
-    a.screen = Screen::Connections;
-    save("connections", &a);
+    a.screen = Screen::Settings;
+    save("settings", &a);
 }
 
 /// Everything lives outside the .exe, so a restart into a new version is the same as any restart.
@@ -295,7 +306,7 @@ fn a_restart_keeps_everything_that_was_entered() {
     let mut a = open();
     let all = |a: &App| [&a.fields.twitch, &a.fields.twitch_id, &a.fields.youtube, &a.fields.google_id].map(Clone::clone);
     assert_eq!((all(&a), a.has_google_secret()), (["host", "tid", "youtube.com/@host", "gid"].map(String::from), false));
-    // Updating from the Connections screen saves the secret too.
+    // Updating from the settings saves the secret too.
     let _ = a.update(Message::Edit(Field::GoogleSecret, "shh".into()));
     let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
     let _ = a.update(Message::Update);
@@ -361,15 +372,14 @@ fn a_ban_is_not_called_done_before_the_platform_says_so() {
 /// A click must land on the row that was under the pointer, even when a warning appears just before it.
 #[test]
 fn a_warning_does_not_move_the_chat() {
-    for size in [SMALL, FULL] {
-        let mut a = app(size);
+    for mut a in everywhere() {
         for i in 0..40 { net(&mut a, Event::Said(chat(&format!("m{i:02}"), Platform::Twitch, "talker", "hello"))); }
         net(&mut a, Event::Said(Chat { ts: now(), ..chat("last", Platform::Twitch, "find_me", "hello") }));
-        let row = |a: &App| screen(a).find("Send").map(|_| ()).and_then(|()| screen(a).find(iced::widget::Id::new("chat"))).map(|t| { let b = t.bounds(); b.y + b.height }).unwrap();
+        let row = |a: &App| screen(a).find(iced::widget::Id::new("chat")).map(|t| { let b = t.bounds(); b.y + b.height }).unwrap();
         let before = row(&a);
         let _ = a.update(Message::Newest(true, Err(Failure::new("GitHub could not be reached."))));
         net(&mut a, Event::Status { platform: Platform::YouTube, state: State::Connecting, detail: "Trying again.".into() });
-        assert_eq!(row(&a), before);
+        assert!((row(&a) - before).abs() < 0.01, "moved from {before} to {}", row(&a));
     }
 }
 
@@ -391,7 +401,7 @@ fn hostile_chat() {
 #[test]
 fn installing_is_offered_only_until_it_is_done_and_keeps_what_was_typed() {
     let mut a = app(FULL);
-    let _ = a.update(Message::Open(crate::app::Screen::Connections));
+    let _ = a.update(Message::Open(crate::app::Screen::Settings));
     assert!(screen(&a).find("Install").is_err());
     a.can_install = true;
     let _ = a.update(Message::Edit(crate::app::Field::GoogleSecret, "typed".into()));
@@ -412,6 +422,71 @@ fn an_offline_channel_can_still_be_moderated_and_is_not_a_problem() {
     assert!(a.can_send(Platform::Twitch) && screen(&a).find("Twitch: #host").is_err());
     let _ = std::fs::remove_file("target/offline-tiny-skia.png");
     assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image("target/offline.png").unwrap());
-    let _ = a.update(Message::Open(crate::app::Screen::Connections));
+    let _ = a.update(Message::Open(crate::app::Screen::Settings));
     assert!(screen(&a).find("Reading chat. The stream is offline.").is_ok());
+}
+
+#[test]
+fn the_theme_starts_as_minimal_and_is_remembered() {
+    let path = std::env::temp_dir().join(format!("modarr-theme-{}.db", std::process::id()));
+    let open = || App::new(Store::open(&path).unwrap(), Arc::new(MemoryVault::default()), None);
+    let mut a = open();
+    assert_eq!((a.look, a.screen), (Look::Minimal, Screen::Settings));
+    let _ = a.update(Message::Resized(FULL));
+    click(&mut a, "Classic");
+    assert_eq!(a.look, Look::Classic);
+    drop(a);
+    assert_eq!(open().look, Look::Classic);
+    for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
+}
+
+/// The card lies on the chat. If the chat made room for it, rows would move just as someone clicks.
+#[test]
+fn picking_someone_in_minimal_moves_nothing_and_closes_again() {
+    let mut a = app(FULL);
+    let chat = |a: &App| screen(a).find(iced::widget::Id::new("chat")).map(|t| t.bounds()).unwrap();
+    let before = chat(&a);
+    select(&mut a, Platform::Twitch, "a");
+    assert_eq!(chat(&a), before);
+    click(&mut a, "Close");
+    assert!(a.selected.is_none() && screen(&a).find("Time out for").is_err());
+    for _ in 0..2 { select(&mut a, Platform::Twitch, "a"); }
+    assert!(a.selected.is_none());
+}
+
+/// While the pointer is on the card it is not on the chat, so new messages must not pile up.
+#[test]
+fn the_card_does_not_hold_the_chat_still() {
+    let mut a = app(FULL);
+    select(&mut a, Platform::Twitch, "a");
+    let mut ui = screen(&a);
+    ui.point_at(iced::Point::new(100.0, 400.0));
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: iced::Point::new(100.0, 400.0) })]);
+    ui.point_at(iced::Point::new(1100.0, 400.0));
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: iced::Point::new(1100.0, 400.0) })]);
+    let points: Vec<_> = ui.into_messages().filter_map(|m| if let Message::Point(on) = m { Some(on) } else { None }).collect();
+    assert_eq!(points, [true, false]);
+}
+
+#[test]
+fn where_a_message_is_from_shows_only_with_two_chats() {
+    let mut a = app(FULL);
+    assert!(a.has_both());
+    let _ = a.update(Message::Edit(Field::YouTubeChannel, String::new()));
+    let _ = a.update(Message::Open(Screen::Chat));
+    assert!(!a.has_both());
+}
+
+#[test]
+fn everything_in_the_bar_fits_in_the_narrowest_window() {
+    for (look, label) in [(Look::Minimal, "Settings"), (Look::Classic, "Full")] {
+        // What doesn't fit is squeezed, so the last one must be as wide as where there is plenty of room.
+        let [narrow, roomy] = [380.0, 800.0].map(|width| {
+            let mut a = app(Size::new(width, 420.0));
+            let _ = a.update(Message::Look(look));
+            let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
+            screen(&a).find(label).unwrap().visible_bounds().unwrap().width
+        });
+        assert!((narrow - roomy).abs() < 0.01, "{label} is {narrow} wide instead of {roomy}");
+    }
 }

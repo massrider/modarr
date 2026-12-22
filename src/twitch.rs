@@ -175,6 +175,13 @@ async fn hello(url: &str) -> Outcome<(Socket, String, Duration)> {
     Ok((socket, id, Duration::from_secs(session["keepalive_timeout_seconds"].as_u64().unwrap_or(30) + 5)))
 }
 
+/// Reads "#1E90FF". Empty for people who never picked one.
+fn color(hex: &str) -> Option<[u8; 3]> {
+    let digits = hex.strip_prefix('#').filter(|d| d.len() == 6)?;
+    let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
 fn event(json: &Value) -> Option<Event> {
     let platform = Platform::Twitch;
     let event = &json["payload"]["event"];
@@ -192,6 +199,7 @@ fn event(json: &Value) -> Option<Event> {
             let at = chrono::DateTime::parse_from_rfc3339(json["metadata"]["message_timestamp"].as_str()?).ok()?;
             Event::Said(Chat {
                 platform, id: text("message_id")?, user_id: text("chatter_user_id")?, user_name: clean(&text("chatter_user_name")?),
+                color: event["color"].as_str().and_then(color),
                 roles, text: clean(event["message"]["text"].as_str()?), ts: at.timestamp_millis(), deleted: false,
             })
         }

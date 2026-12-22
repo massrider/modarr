@@ -157,7 +157,7 @@ impl Auth {
         let (status, json) = answer(self.http.post(&self.token_url).form(&form), name).await?;
         // The app's ID or secret is wrong. The sign-in itself may be fine, so it stays.
         if json["error"] == "invalid_client" {
-            return Err(Failure { status: Some(401), message: format!("{name} did not accept the client ID and secret. Check them in Connections."), unsure: false });
+            return Err(Failure { status: Some(401), message: format!("{name} did not accept the client ID and secret. Check them in Settings."), unsure: false });
         }
         if status == 400 || status == 401 {
             *held = None;

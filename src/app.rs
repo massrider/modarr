@@ -25,7 +25,14 @@ pub type Key = (Platform, String);
 fn key(c: &Chat) -> Key { (c.platform, c.id.clone()) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Screen { Chat, Connections }
+pub enum Screen { Chat, Settings }
+/// How the chat is laid out. Called a theme on screen, but iced has a `Theme` of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look { Minimal, Classic }
+impl Look {
+    pub const ALL: [Self; 2] = [Self::Minimal, Self::Classic];
+    pub fn name(self) -> &'static str { match self { Self::Minimal => "Minimal", Self::Classic => "Classic" } }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab { Messages, Notes, Actions }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +44,7 @@ pub enum Message {
     Net((Platform, u64), Event), Fonts, Dismiss, Frame, Escape, Resized(Size),
     Point(bool), Select(Key), HoldStart, HoldEnd,
     Act(Action), Acted { room: Room, action: Action, struck: Vec<Key>, result: Outcome<Option<String>> },
-    TogglePin, ToggleShow(Platform), ToggleFind, Find(String), Resize(Size), Open(Screen),
+    TogglePin, ToggleShow(Platform), ToggleFind, Find(String), Resize(Size), Open(Screen), Look(Look),
     ToggleTarget(Platform), Draft(String), Send, Sent { platform: Platform, text: String, result: Outcome<()> },
     Tab(Tab), NoteDraft(String), SaveNote, DeleteNote(i64),
     Edit(Field, String), Connect(Platform), SignIn(Platform), Code(Outcome<Code>), SignedIn(Platform, Outcome<String>), SignOut(Platform), SignedOut(Platform, Outcome<()>),
@@ -91,6 +98,7 @@ pub struct App {
     pub pinned: bool,
     pub size: Size,
     pub screen: Screen,
+    pub look: Look,
     pub find: Option<String>,
     pub draft: String,
     /// The last thing that happened, and whether it needs attention.
@@ -130,13 +138,14 @@ impl App {
         let quota: Value = store.get("youtube.quota").and_then(|q| serde_json::from_str(&q).ok()).unwrap_or_default();
         let units = if quota["day"] == youtube::quota_day() { quota["used"].as_u64().unwrap_or(0) as u32 } else { 0 };
         let first = store.get("opened").is_none();
+        let look = Look::ALL.into_iter().find(|l| store.get("theme").as_deref() == Some(l.name())).unwrap_or(Look::Minimal);
         let mut app = Self {
             links: [link(Platform::Twitch), link(Platform::YouTube)], chat: Vec::new(),
             rooms: Platform::ALL.map(|platform| Room { platform, channel: String::new() }),
             connected: Default::default(),
             store, vault, twitch_auth, youtube_auth, twitch: None, youtube: None, waiting: Vec::new(), pointing: false, selected: None,
             person: Person::default(), tab: Tab::Messages, note: String::new(), hold: None, pinned: false, size: FULL,
-            screen: if first { Screen::Connections } else { Screen::Chat }, find: None, draft: String::new(),
+            screen: if first { Screen::Settings } else { Screen::Chat }, look, find: None, draft: String::new(),
             said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
         };
@@ -411,6 +420,8 @@ impl App {
             }, move |result| Message::Sent { platform, text: text.clone(), result })
         }))
     }
+    /// With only one chat, nothing has to say where a message is from.
+    pub fn has_both(&self) -> bool { self.rooms.iter().all(|r| !r.channel.is_empty()) }
     pub fn can_send(&self, p: Platform) -> bool { matches!(self.link(p).state, State::Live | State::Offline) && self.link(p).account.is_some() }
 
     fn sign_in(&mut self, platform: Platform) -> Task<Message> {
@@ -446,7 +457,7 @@ impl App {
             Message::Point(on) => { self.pointing = on; self.release(); }
             Message::Escape => {
                 self.hold = None;
-                if self.screen == Screen::Connections && !self.is_first_open() { self.leave_connections(); }
+                if self.screen == Screen::Settings && !self.is_first_open() { self.leave_connections(); }
                 else if self.find.is_some() { self.find = None; }
                 else { self.selected = None; self.refresh_person(); self.release(); }
             }
@@ -454,7 +465,7 @@ impl App {
                 self.hold = None;
                 self.note.clear();
                 let again = self.selected.as_ref().map(key).as_ref() == Some(&which);
-                self.selected = if again && self.is_small() { None } else { self.chat.iter().find(|c| key(c) == which).cloned() };
+                self.selected = if again && (self.is_small() || self.look == Look::Minimal) { None } else { self.chat.iter().find(|c| key(c) == which).cloned() };
                 self.refresh_person();
                 self.release();
             }
@@ -481,6 +492,7 @@ impl App {
             Message::Find(text) => self.find = Some(text),
             Message::Open(Screen::Chat) => self.leave_connections(),
             Message::Open(screen) => self.screen = screen,
+            Message::Look(look) => { self.look = look; let saved = self.store.set("theme", look.name()); self.kept(saved); }
             Message::Draft(text) => self.draft = text,
             Message::Send => return self.send(),
             Message::Sent { platform, text, result } => match result {

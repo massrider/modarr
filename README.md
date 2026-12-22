@@ -41,6 +41,7 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 - Chat holds still while you point at it, so you always click the right message
 - Send a message to one chat or both
 - Find messages by name or text
+- Two themes: Minimal, which is just the chat, and Classic, with larger text and a panel beside it
 - Small window that can stay on top of your game
 - One-click updates, installed only if they are signed by Modarr's maker
 
@@ -54,7 +55,7 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 
 ## Setup
 
-Open **Connections** and enter the channel you moderate. What else you need depends on the platform:
+Open **Settings** and enter the channel you moderate. What else you need depends on the platform:
 
 | | Read chat | Moderate and send |
 |---|---|---|

@@ -81,7 +81,7 @@ fn message(item: &Value) -> Option<Chat> {
     let name = clean(&words(&inner["authorName"]));
     Some(Chat {
         platform: Platform::YouTube, id: api_id(outer["id"].as_str()?), user_id: user_id.into(),
-        user_name: if name.is_empty() { user_id.into() } else { name }, text, deleted: false,
+        user_name: if name.is_empty() { user_id.into() } else { name }, color: None, text, deleted: false,
         roles: roles.into_iter().filter(|(on, _)| *on).map(|(_, r)| r.into()).collect(),
         ts: outer["timestampUsec"].as_str()?.parse::<i64>().ok()? / 1000,
     })

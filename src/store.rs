@@ -56,6 +56,8 @@ impl Store {
                 id INTEGER PRIMARY KEY, platform TEXT NOT NULL, userId TEXT NOT NULL,
                 text TEXT NOT NULL, actor TEXT NOT NULL, ts INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS notes_user ON notes (platform, userId);")?;
+        // New in 0.5.0. Older versions read and write the table with or without it.
+        if db.prepare("SELECT color FROM messages").is_err() { db.execute_batch("ALTER TABLE messages ADD COLUMN color INTEGER")?; }
         db.execute("DELETE FROM messages WHERE ts < ?", [now() - KEEP_DAYS * DAY])?;
         Ok(Self(db))
     }
@@ -69,8 +71,8 @@ impl Store {
 
     /// False when it was already there.
     pub fn add(&self, m: &Chat, channel: &str) -> rusqlite::Result<bool> {
-        self.0.prepare_cached("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")?
-            .execute(params![m.platform.key(), m.id, m.user_id, m.user_name, serde_json::json!(m.roles).to_string(), m.text, m.ts, m.deleted, channel]).map(|n| n > 0)
+        self.0.prepare_cached("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+            .execute(params![m.platform.key(), m.id, m.user_id, m.user_name, serde_json::json!(m.roles).to_string(), m.text, m.ts, m.deleted, channel, m.color.map(|[r, g, b]| u32::from_be_bytes([0, r, g, b]))]).map(|n| n > 0)
     }
     pub fn recent(&self, room: &Room, limit: u32) -> rusqlite::Result<Vec<Chat>> {
         let mut found = self.chats("SELECT * FROM messages WHERE platform = ? AND channel = ? ORDER BY ts DESC LIMIT ?", params![room.platform.key(), room.channel, limit])?;
@@ -143,6 +145,7 @@ fn chat(r: &Row<'_>) -> rusqlite::Result<Option<Chat>> {
         platform, id: r.get("id")?, user_id: r.get("userId")?,
         // Versions before 0.3.2 saved these as they came.
         user_name: clean(&r.get::<_, String>("userName")?),
+        color: r.get::<_, Option<u32>>("color")?.map(|c| { let [_, r, g, b] = c.to_be_bytes(); [r, g, b] }),
         roles: serde_json::from_str(&r.get::<_, String>("roles")?).unwrap_or_default(),
         text: clean(&r.get::<_, String>("text")?), ts: r.get("ts")?, deleted: r.get("deleted")?,
     }))
@@ -154,7 +157,7 @@ mod tests {
     const TW: Platform = Platform::Twitch;
     fn room() -> Room { Room { platform: TW, channel: "host".into() } }
     fn said(id: &str, ts: i64) -> Chat {
-        Chat { platform: TW, id: id.into(), user_id: "5".into(), user_name: "Ann".into(), roles: vec!["mod".into()], text: "hi 🔥".into(), ts, deleted: false }
+        Chat { platform: TW, id: id.into(), user_id: "5".into(), user_name: "Ann".into(), color: Some([255, 105, 180]), roles: vec!["mod".into()], text: "hi 🔥".into(), ts, deleted: false }
     }
     fn timeout(seconds: u32) -> Action { Action::Timeout { user_id: "5".into(), user_name: "Ann".into(), seconds } }
 
@@ -168,7 +171,7 @@ mod tests {
             assert!(!s.add(&said("new", now()), "host").unwrap(), "the same message twice");
             s.add_note(TW, "5", "keep").unwrap();
             // The server version also saved Kick, which this app does not know.
-            s.0.execute("INSERT INTO messages VALUES ('kick', 'k', '5', 'Ann', '[]', 'hi', ?, 0, 'host')", [now()]).unwrap();
+            s.0.execute("INSERT INTO messages VALUES ('kick', 'k', '5', 'Ann', '[]', 'hi', ?, 0, 'host', NULL)", [now()]).unwrap();
         }
         let s = Store::open(&path).unwrap();
         let ids: Vec<_> = s.recent(&room(), 200).unwrap().into_iter().map(|c| c.id).collect();
@@ -176,6 +179,29 @@ mod tests {
         assert_eq!(s.from_user(&room(), "5").unwrap()[0].roles, ["mod"]);
         assert!(s.from_user(&Room { channel: "other".into(), ..room() }, "5").unwrap().is_empty());
         drop(s);
+        for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
+    }
+
+    /// A database from 0.4.1 has no colours. Nothing in it may get lost, and 0.4.1 must still be able to use it.
+    #[test]
+    fn an_older_history_opens_with_everything_in_it() {
+        let path = std::env::temp_dir().join(format!("modarr-old-{}.db", std::process::id()));
+        let add = "INSERT INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel) VALUES ('twitch', ?, '5', 'Ann', '[]', 'hi', ?, 0, 'host')";
+        {
+            let s = Store::open(&path).unwrap();
+            s.0.execute_batch("ALTER TABLE messages DROP COLUMN color").unwrap();
+            s.0.execute(add, params!["old", now() - 2]).unwrap();
+            s.set("twitchChannel", "host").unwrap();
+            s.add_note(TW, "5", "keep").unwrap();
+        }
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            assert_eq!((s.get("twitchChannel").as_deref(), s.notes(TW, "5").unwrap().len()), (Some("host"), 1));
+            s.add(&said("new", now() - 1), "host").unwrap();
+            let colors: Vec<_> = s.recent(&room(), 9).unwrap().into_iter().map(|c| (c.id, c.color)).collect();
+            assert_eq!(colors[..2], [("old".into(), None), ("new".into(), Some([255, 105, 180]))]);
+            s.0.execute("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel) VALUES ('twitch', 'by-0.4.1', '5', 'Ann', '[]', 'hi', ?, 0, 'host')", [now()]).unwrap();
+        }
         for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
     }
 

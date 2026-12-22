@@ -18,6 +18,8 @@ pub struct Chat {
     pub id: String,
     pub user_id: String,
     pub user_name: String,
+    /// Red, green and blue, as picked on Twitch. YouTube has none.
+    pub color: Option<[u8; 3]>,
     pub roles: Vec<String>,
     pub text: String,
     /// Milliseconds since 1970.
