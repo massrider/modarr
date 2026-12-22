@@ -404,3 +404,14 @@ fn installing_is_offered_only_until_it_is_done_and_keeps_what_was_typed() {
     a.failed.clear();
     assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image("target/install.png").unwrap());
 }
+
+#[test]
+fn an_offline_channel_can_still_be_moderated_and_is_not_a_problem() {
+    let mut a = app(FULL);
+    net(&mut a, Event::Status { platform: Platform::Twitch, state: State::Offline, detail: "#host".into() });
+    assert!(a.can_send(Platform::Twitch) && screen(&a).find("Twitch: #host").is_err());
+    let _ = std::fs::remove_file("target/offline-tiny-skia.png");
+    assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image("target/offline.png").unwrap());
+    let _ = a.update(Message::Open(crate::app::Screen::Connections));
+    assert!(screen(&a).find("Reading chat. The stream is offline.").is_ok());
+}

@@ -26,7 +26,11 @@ pub struct Chat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State { Off, Connecting, Waiting, Live, Ended, Problem }
+pub enum State {
+    Off, Connecting, Waiting, Live, Ended, Problem,
+    /// The chat is connected, but the stream is not on. Twitch chat never closes.
+    Offline,
+}
 
 /// What a platform reports while it runs.
 #[derive(Debug, Clone, PartialEq)]

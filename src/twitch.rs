@@ -12,9 +12,10 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const EVENTS: [&str; 4] = ["channel.chat.message", "channel.chat.message_delete", "channel.chat.clear_user_messages", "channel.chat.clear"];
 /// Twitch requires apps to check a sign-in at least hourly.
 const CHECK_EVERY: Duration = Duration::from_secs(3600);
+const LOOK_FOR_STREAM_EVERY: Duration = Duration::from_secs(60);
 const LONGEST_RETRY: Duration = Duration::from_secs(30);
 
-pub struct Twitch { pub helix: String, pub socket: String, pub validate: String, pub channel: String, pub auth: Arc<Auth>, broadcaster: OnceCell<String> }
+pub struct Twitch { pub helix: String, pub socket: String, pub validate: String, pub channel: String, pub auth: Arc<Auth>, pub look_every: Duration, broadcaster: OnceCell<String> }
 
 /// The bare name from a name or a link.
 pub fn channel_name(input: &str) -> String {
@@ -28,7 +29,7 @@ impl Twitch {
     pub fn new(channel: &str, auth: Arc<Auth>) -> Self {
         Self {
             helix: "https://api.twitch.tv/helix".into(), socket: "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30".into(),
-            validate: "https://id.twitch.tv/oauth2/validate".into(), channel: channel_name(channel), auth, broadcaster: OnceCell::new(),
+            validate: "https://id.twitch.tv/oauth2/validate".into(), channel: channel_name(channel), auth, look_every: LOOK_FOR_STREAM_EVERY, broadcaster: OnceCell::new(),
         }
     }
 
@@ -66,11 +67,24 @@ impl Twitch {
         let (mut socket, session, mut silence) = hello(&self.socket).await?;
         self.subscribe(&session).await?;
         *tries = 0;
-        let _ = out.send(Event::Status { platform: Platform::Twitch, state: State::Live, detail: format!("#{}", self.channel) }).await;
+        let mut is_live = None;
+        // The first tick comes at once.
+        let mut look = tokio::time::interval(self.look_every);
         let mut check = tokio::time::interval(CHECK_EVERY);
         check.tick().await;
         loop {
             let json = tokio::select! {
+                biased;
+                _ = look.tick() => {
+                    // A failed look changes nothing: the chat itself is fine.
+                    let now = self.is_live().await.ok().or(is_live).unwrap_or(false);
+                    if is_live != Some(now) {
+                        is_live = Some(now);
+                        let state = if now { State::Live } else { State::Offline };
+                        let _ = out.send(Event::Status { platform: Platform::Twitch, state, detail: format!("#{}", self.channel) }).await;
+                    }
+                    continue;
+                }
                 json = next(&mut socket, silence) => json?,
                 _ = check.tick() => { self.check().await?; continue; }
             };
@@ -101,6 +115,12 @@ impl Twitch {
         let bodies = EVENTS.map(|kind| json!({ "type": kind, "version": "1", "condition": { "broadcaster_user_id": host, "user_id": me },
             "transport": { "method": "websocket", "session_id": session } }));
         try_join_all(bodies.iter().map(|body| self.auth.call(Method::POST, &url, &[], Some(body)))).await.map(drop)
+    }
+
+    /// Whether the stream is on. Being connected to the chat says nothing about that.
+    async fn is_live(&self) -> Outcome<bool> {
+        let json = self.auth.call(Method::GET, &format!("{}/streams", self.helix), &[("user_id", self.broadcaster().await?)], None).await?;
+        Ok(json["data"][0]["type"] == "live")
     }
 
     async fn check(&self) -> Outcome<()> {

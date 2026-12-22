@@ -84,7 +84,7 @@ fn dot<'a>(state: State) -> El<'a> {
     let (fill, edge) = match state {
         State::Live => (LIVE, LIVE),
         State::Connecting | State::Problem => (NOTICE, NOTICE),
-        State::Off | State::Waiting | State::Ended => (Color::TRANSPARENT, MUTED),
+        State::Off | State::Waiting | State::Ended | State::Offline => (Color::TRANSPARENT, MUTED),
     };
     container(space().width(9).height(9)).style(move |_| container::background(fill).border(Border { color: edge, width: 1.5, radius: 4.5.into() })).into()
 }
@@ -92,7 +92,7 @@ fn dot<'a>(state: State) -> El<'a> {
 /// Shown above the message box when a chat needs attention.
 fn trouble(app: &App, p: Platform) -> Option<El<'_>> {
     let link = app.link(p);
-    if link.hidden || matches!(link.state, State::Live | State::Waiting) || link.detail.is_empty() { return None; }
+    if link.hidden || matches!(link.state, State::Live | State::Offline | State::Waiting) || link.detail.is_empty() { return None; }
     let words = text(format!("{}: {}", p.name(), link.detail)).size(14).color(NOTICE).width(Fill);
     Some(container(row![words, tool("Connections", Message::Open(Screen::Connections))].spacing(10).align_y(Center)).padding([6, 14]).width(Fill).style(|_| container::background(PANEL)).into())
 }
@@ -283,7 +283,7 @@ fn connections(app: &App) -> El<'_> {
 
 fn section<'a>(app: &'a App, p: Platform, hint: &'a str, field: Field, value: &'a str, why: String) -> El<'a> {
     let link = app.link(p);
-    let state = match (link.state, link.detail.is_empty()) { (State::Live, _) => "Reading chat.".to_owned(), (_, false) => link.detail.clone(), _ => "Not connected.".into() };
+    let state = match (link.state, link.detail.is_empty()) { (State::Live, _) => "Live. Reading chat.".to_owned(), (State::Offline, _) => "Reading chat. The stream is offline.".into(), (_, false) => link.detail.clone(), _ => "Not connected.".into() };
     let channel = row![
         labelled("Channel", input(hint, value).on_input(move |t| Message::Edit(field, t)).on_submit(Message::Connect(p)).into()),
         button(text(if matches!(link.state, State::Off | State::Ended | State::Problem) { "Connect" } else { "Reconnect" })).padding([12, 18]).style(control).on_press(Message::Connect(p)),

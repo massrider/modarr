@@ -411,7 +411,7 @@ impl App {
             }, move |result| Message::Sent { platform, text: text.clone(), result })
         }))
     }
-    pub fn can_send(&self, p: Platform) -> bool { self.link(p).state == State::Live && self.link(p).account.is_some() }
+    pub fn can_send(&self, p: Platform) -> bool { matches!(self.link(p).state, State::Live | State::Offline) && self.link(p).account.is_some() }
 
     fn sign_in(&mut self, platform: Platform) -> Task<Message> {
         let browse = self.browse;

@@ -208,6 +208,7 @@ fn youtube_understands_links() {
 async fn twitch(status: u16) -> (Fake, TcpListener, Arc<Twitch>) {
     let fake = Fake::start(move |a| match format!("{} {}", a.method, a.path).as_str() {
         "GET /users" => (200, json!({ "data": [{ "id": "1", "display_name": "Host" }] }).to_string()),
+        "GET /streams" => (200, json!({ "data": [{ "type": "live" }] }).to_string()),
         "POST /moderation/bans" => (status, json!({ "message": "not a moderator" }).to_string()),
         "POST /chat/messages" => (200, json!({ "data": [{ "is_sent": false, "drop_reason": { "message": "too spicy" } }] }).to_string()),
         _ => (204, String::new()),
@@ -259,6 +260,35 @@ async fn twitch_reads_chat_and_sends_correct_requests() {
     tw.act(&Action::Lift { user_id, user_name, external_id: None }).await.unwrap();
     assert_eq!(fake.all("DELETE /moderation/bans")[0].get("user_id"), Some("5"));
     assert!(tw.send("hey").await.unwrap_err().message.contains("too spicy"));
+    job.abort();
+}
+
+/// Twitch chat stays open around the clock, so a working chat must not look like a running stream.
+#[tokio::test]
+async fn twitch_is_live_only_while_the_stream_is_on() {
+    let answers = Mutex::new(vec![(200, true), (500, false), (200, false), (200, false)]);
+    let fake = Fake::start(move |a| match a.path.as_str() {
+        "/users" => (200, json!({ "data": [{ "id": "1" }] }).to_string()),
+        "/streams" => {
+            let mut all = answers.lock().unwrap();
+            let (status, on) = if all.len() > 1 { all.pop().unwrap() } else { all[0] };
+            (status, if on { json!({ "data": [{ "type": "live" }] }) } else { json!({ "data": [] }) }.to_string())
+        }
+        _ => (204, String::new()),
+    }).await;
+    let sockets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut tw = Twitch::new("host", signed_in(Platform::Twitch, ""));
+    (tw.helix, tw.socket, tw.look_every) = (fake.url.clone(), format!("ws://{}", sockets.local_addr().unwrap()), Duration::from_millis(100));
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(Arc::new(tw).watch(tx));
+    let mut socket = welcome(&sockets, "s1").await;
+    let status = |state| Event::Status { platform: Platform::Twitch, state, detail: "#host".into() };
+    assert_eq!(next(&mut events).await, status(State::Offline));
+    // Neither saying the same again nor a failed look is news.
+    assert_eq!(next(&mut events).await, status(State::Live));
+    assert_eq!(fake.all("GET /streams")[0].get("user_id"), Some("1"));
+    chat(&mut socket, "m1").await;
+    assert_eq!(id_of(next(&mut events).await), "m1");
     job.abort();
 }
 
