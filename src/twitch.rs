@@ -1,6 +1,6 @@
 //! Twitch: chat over EventSub, mod actions over Helix.
 use crate::auth::{Auth, answer};
-use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, State};
+use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, State, clean};
 use iced::futures::{SinkExt, StreamExt, channel::mpsc::Sender, future::try_join_all};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -18,7 +18,10 @@ pub struct Twitch { pub helix: String, pub socket: String, pub validate: String,
 
 /// The bare name from a name or a link.
 pub fn channel_name(input: &str) -> String {
-    input.trim().trim_end_matches('/').rsplit('/').next().unwrap_or_default().trim_start_matches(['#', '@']).to_lowercase()
+    let input = input.trim().trim_start_matches(['#', '@']);
+    let Some((_, path)) = input.split_once("twitch.tv/") else { return input.to_lowercase() };
+    // Links to a popped-out chat or the mod view have the name in second place.
+    path.split(['/', '?', '#']).find(|part| !["", "popout", "moderator", "embed", "u"].contains(part)).unwrap_or_default().to_lowercase()
 }
 
 impl Twitch {
@@ -168,8 +171,8 @@ fn event(json: &Value) -> Option<Event> {
             }
             let at = chrono::DateTime::parse_from_rfc3339(json["metadata"]["message_timestamp"].as_str()?).ok()?;
             Event::Said(Chat {
-                platform, id: text("message_id")?, user_id: text("chatter_user_id")?, user_name: text("chatter_user_name")?,
-                roles, text: event["message"]["text"].as_str()?.into(), ts: at.timestamp_millis(), deleted: false,
+                platform, id: text("message_id")?, user_id: text("chatter_user_id")?, user_name: clean(&text("chatter_user_name")?),
+                roles, text: clean(event["message"]["text"].as_str()?), ts: at.timestamp_millis(), deleted: false,
             })
         }
         "channel.chat.message_delete" => Event::Deleted { platform, id: text("message_id")? },

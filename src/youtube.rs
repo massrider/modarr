@@ -2,7 +2,7 @@
 //! no sign-in and every API unit goes to mod actions. YouTube does not document the page
 //! and can change it at any time. Mod actions use the official API.
 use crate::auth::Auth;
-use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, State};
+use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, State, clean};
 use base64::{Engine, engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD}};
 use iced::futures::{SinkExt, channel::mpsc::Sender};
 use reqwest::Method;
@@ -72,12 +72,13 @@ fn message(item: &Value) -> Option<Chat> {
     let user_id = outer["authorExternalChannelId"].as_str()?;
     let inner = outer["header"].get("liveChatSponsorshipsHeaderRenderer").unwrap_or(outer);
     let text = [&outer["purchaseAmountText"], &inner["primaryText"], &outer["headerPrimaryText"], &outer["headerSubtext"], &outer["message"]]
-        .map(words).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ").trim().to_owned();
+        .map(words).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+    let text = clean(&text).trim().to_owned();
     if text.is_empty() { return None; }
     let badges: Vec<_> = inner["authorBadges"].as_array().into_iter().flatten().map(|b| &b["liveChatAuthorBadgeRenderer"]).collect();
     let has = |icon: &str| badges.iter().any(|b| b["icon"]["iconType"] == icon);
     let roles = [(has("OWNER"), "host"), (has("MODERATOR"), "mod"), (badges.iter().any(|b| b.get("customThumbnail").is_some()), "member")];
-    let name = words(&inner["authorName"]);
+    let name = clean(&words(&inner["authorName"]));
     Some(Chat {
         platform: Platform::YouTube, id: api_id(outer["id"].as_str()?), user_id: user_id.into(),
         user_name: if name.is_empty() { user_id.into() } else { name }, text, deleted: false,
@@ -215,6 +216,8 @@ impl YouTube {
         let id = json.pointer("/items/0/liveStreamingDetails/activeLiveChatId").and_then(Value::as_str)
             .ok_or_else(|| Failure::new("YouTube did not give this account access to the chat."))?;
         let mut w = self.watching.lock().unwrap();
+        // A new stream may have started meanwhile, and a ban must not go to the old one's chat.
+        if w.video.as_ref() != Some(&video) { return Err(Failure::new("The stream has just changed. Try again.")); }
         w.title = json.pointer("/items/0/snippet/title").and_then(Value::as_str).unwrap_or_default().into();
         w.chat_id = Some(id.into());
         Ok(id.into())

@@ -80,3 +80,21 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.message) }
 }
 pub type Outcome<T> = Result<T, Failure>;
+
+/// Longer than any message that Twitch or YouTube allows.
+const LONGEST_TEXT: usize = 2000;
+
+/// Makes names and messages safe to show. Line breaks could fake a row from someone else, and
+/// hidden direction or zero-width characters could make a name read as another one.
+pub fn clean(text: &str) -> String {
+    let mut safe = String::new();
+    for c in text.chars().take(LONGEST_TEXT) {
+        match c {
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => if !safe.ends_with(' ') { safe.push(' '); },
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}' | '\u{2060}' | '\u{feff}' => {}
+            c if c.is_control() => {}
+            c => safe.push(c),
+        }
+    }
+    safe
+}

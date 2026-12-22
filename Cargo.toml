@@ -1,6 +1,6 @@
 [package]
 name = "modarr-desktop"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Moderate Twitch and YouTube live chat from one window"
 repository = "https://github.com/massrider/modarr"
@@ -12,7 +12,7 @@ iced = { version = "=0.14.0", features = ["tokio", "image-without-codecs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "charset"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"

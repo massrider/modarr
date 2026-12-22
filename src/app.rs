@@ -153,7 +153,9 @@ impl App {
     fn hint(&mut self, text: impl Into<String>) { self.said = (text.into(), true); }
     fn warn(&mut self, text: impl Into<String>) {
         let text = text.into();
-        if !self.failed.contains(&text) { self.failed.push(text); }
+        // Only the newest ones show, so one that happens again has to move to the end.
+        self.failed.retain(|f| *f != text);
+        self.failed.push(text);
     }
     /// Losing history quietly would be worse than a message.
     fn kept<T>(&mut self, result: rusqlite::Result<T>) -> Option<T> {
@@ -310,7 +312,7 @@ impl App {
         if self.link(platform).account.is_some() { self.link_mut(platform).account = crate::auth::saved_name(&*self.vault, platform); }
     }
 
-    /// Shows the result at once. `Acted` puts it back if the platform refuses.
+    /// Crosses messages out at once. `Acted` puts them back if the platform refuses, and says what really happened.
     fn act(&mut self, action: Action) -> Task<Message> {
         let Some(platform) = self.selected.as_ref().map(|c| c.platform) else { return Task::none() };
         self.hold = None;
@@ -321,10 +323,10 @@ impl App {
             Action::Lift { .. } => Vec::new(),
         };
         self.say(match &action {
-            Action::Delete { .. } => format!("Deleted a message from {name}"),
-            Action::Timeout { seconds, .. } => format!("Timed out {name} for {}", length(*seconds)),
-            Action::Ban { .. } => format!("Banned {name}"),
-            Action::Lift { .. } => format!("Lifted the restriction on {name}"),
+            Action::Delete { .. } => format!("Deleting a message from {name}"),
+            Action::Timeout { .. } => format!("Timing out {name}"),
+            Action::Ban { .. } => format!("Banning {name}"),
+            Action::Lift { .. } => format!("Lifting the restriction on {name}"),
         });
         if self.is_small() { self.selected = None; self.release(); }
         let (twitch, youtube) = (self.twitch.clone(), self.youtube.clone());
@@ -352,8 +354,16 @@ impl App {
                     Action::Lift { .. } => Ok(()),
                 };
                 self.kept(saved);
+                let name = action.user().1;
+                self.say(match action {
+                    Action::Delete { .. } => format!("Deleted a message from {name}"),
+                    Action::Timeout { seconds, .. } => format!("Timed out {name} for {}", length(*seconds)),
+                    Action::Ban { .. } => format!("Banned {name}"),
+                    Action::Lift { .. } => format!("Lifted the restriction on {name}"),
+                });
             }
             Err(e) => {
+                self.say("");
                 self.recheck(platform);
                 let name = action.user().1;
                 let (did, undone) = match action {

@@ -43,7 +43,31 @@ fn boot() -> (App, Task<Message>) {
     (App::new(store, vault(), problem), Task::batch(FONTS.map(|f| iced::font::load(f).map(|_| Message::Fonts)).into_iter().chain([Task::done(Message::LookForUpdate(false))])))
 }
 
+/// Windows looks for system files such as dwmapi.dll beside the .exe first. People run Modarr from
+/// Downloads, where any website can leave a file with that name. This has Windows look only in its own folder.
+#[cfg(windows)]
+mod only_system_dlls {
+    const SYSTEM32: u16 = 0x800;
+    #[repr(C, align(8))]
+    pub struct LoadConfig([u16; 56]);
+    /// For the DLLs that load before `main`. Windows reads this table from the .exe itself: its size
+    /// comes first, and DependentLoadFlags is at byte 78.
+    #[used]
+    #[unsafe(no_mangle)]
+    pub static _load_config_used: LoadConfig = { let mut table = [0; 56]; table[0] = 112; table[39] = SYSTEM32; LoadConfig(table) };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn SetDefaultDllDirectories(flags: u32) -> i32; }
+    /// For the ones that load later, such as the graphics drivers.
+    pub fn from_now_on() {
+        // SAFETY: a plain Windows call that takes a number and touches no memory of ours.
+        unsafe { SetDefaultDllDirectories(SYSTEM32.into()); }
+    }
+}
+
 fn main() -> iced::Result {
+    #[cfg(windows)]
+    only_system_dlls::from_now_on();
     let _ = fs::create_dir_all(folder());
     // Two copies would use up each other's Twitch sign-in, so the second one leaves.
     let lock = fs::File::create(folder().join("lock"));

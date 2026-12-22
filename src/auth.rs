@@ -56,7 +56,8 @@ impl Vault for MemoryVault {
 }
 
 pub fn client() -> Client {
-    Client::builder().timeout(Duration::from_secs(15)).build().expect("the HTTP client has valid settings")
+    // Never without encryption, not even when a page redirects. Only the tests' own server has none.
+    Client::builder().timeout(Duration::from_secs(15)).https_only(!cfg!(test)).build().expect("the HTTP client has valid settings")
 }
 
 /// Who was signed in last time, without starting anything.
@@ -92,9 +93,25 @@ impl Auth {
     }
 
     pub async fn sign_out(&self) -> Outcome<()> {
-        let mut held = self.tokens.lock().await;
-        *held = None;
-        self.vault.save(self.platform.key(), None)
+        let old = {
+            let mut held = self.tokens.lock().await;
+            self.vault.save(self.platform.key(), None)?;
+            held.take()
+        };
+        let Some(old) = old else { return Ok(()) };
+        // Forgetting it here is not enough: a copy that someone took would go on working.
+        let (name, url) = (self.platform.name(), self.token_url.replace("/token", "/revoke"));
+        let form = match self.platform {
+            Platform::Twitch => vec![("client_id", &*self.client_id), ("token", &*old.access)],
+            // This one cancels both.
+            Platform::YouTube => vec![("token", &*old.refresh)],
+        };
+        match answer(self.http.post(url).form(&form), name).await {
+            // 400 means that it no longer worked anyway.
+            Ok((200 | 400, _)) => Ok(()),
+            _ => Err(Failure::new(format!("Signed out on this PC, but {name} did not confirm it. To be sure, remove your app in your {} account settings.",
+                if self.platform == Platform::Twitch { "Twitch" } else { "Google" }))),
+        }
     }
 
     /// One request with this access token, whoever it belongs to.
@@ -138,6 +155,10 @@ impl Auth {
         let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", &old.refresh), ("client_id", &self.client_id)];
         if let Some(secret) = &self.client_secret { form.push(("client_secret", secret)); }
         let (status, json) = answer(self.http.post(&self.token_url).form(&form), name).await?;
+        // The app's ID or secret is wrong. The sign-in itself may be fine, so it stays.
+        if json["error"] == "invalid_client" {
+            return Err(Failure { status: Some(401), message: format!("{name} did not accept the client ID and secret. Check them in Connections."), unsure: false });
+        }
         if status == 400 || status == 401 {
             *held = None;
             let _ = self.vault.save(self.platform.key(), None);

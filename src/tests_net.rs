@@ -373,12 +373,13 @@ async fn google_sign_in_accepts_only_its_own_answer() {
         "/token" => (200, json!({ "access_token": "a", "refresh_token": "r" }).to_string()),
         _ => (200, json!({ "items": [{ "id": "UCme", "snippet": { "title": "Me" } }] }).to_string()),
     }).await;
-    let auth = Arc::new(Auth::new(Platform::YouTube, &format!("{}/token", fake.url), "cid", Some("shh".into()), Arc::new(MemoryVault::default())));
+    // The dots keep it from turning up by chance in the random parts of the link.
+    let auth = Arc::new(Auth::new(Platform::YouTube, &format!("{}/token", fake.url), "cid", Some("s.h.h".into()), Arc::new(MemoryVault::default())));
     let wait = signin::google_start(&auth, "https://accounts.google.com/o/oauth2/v2/auth").await.unwrap();
     let url = reqwest::Url::parse(&wait.url).unwrap();
     let part = |key: &str| url.query_pairs().find(|(k, _)| k == key).unwrap().1.into_owned();
     let (back, state) = (part("redirect_uri"), part("state"));
-    assert!(back.starts_with("http://127.0.0.1:") && !wait.url.contains("shh"));
+    assert!(back.starts_with("http://127.0.0.1:") && !wait.url.contains("s.h.h"), "{}", wait.url);
     let (job_auth, channels) = (auth.clone(), format!("{}/channels", fake.url));
     let job = tokio::spawn(async move { signin::google_wait(&job_auth, wait, &channels).await });
     let http = reqwest::Client::new();
@@ -386,7 +387,7 @@ async fn google_sign_in_accepts_only_its_own_answer() {
     assert_eq!(http.get(format!("{back}/?state={state}&code=good")).send().await.unwrap().status(), 200);
     assert_eq!(job.await.unwrap().unwrap(), "Me");
     let sent = &fake.all("POST /token")[0].body;
-    assert!(sent.contains("code=good") && sent.contains("code_verifier=") && sent.contains("client_secret=shh") && !sent.contains("evil"));
+    assert!(sent.contains("code=good") && sent.contains("code_verifier=") && sent.contains("client_secret=s.h.h") && !sent.contains("evil"));
     assert_eq!(auth.tokens().await.unwrap().account_id, "UCme");
 }
 
@@ -403,6 +404,47 @@ async fn twitch_sign_in_waits_for_the_browser() {
     assert_eq!(code.code, "AB");
     assert_eq!(signin::twitch_wait(&auth, &code, &format!("{}/users", fake.url)).await.unwrap(), "Me");
     assert_eq!(auth.tokens().await.unwrap().account_id, "7");
+}
+
+#[tokio::test]
+async fn a_wrong_google_secret_does_not_throw_the_sign_in_away() {
+    let fake = Fake::start(|a| if a.path == "/token" { (401, json!({ "error": "invalid_client" }).to_string()) } else { (401, "{}".into()) }).await;
+    let auth = signed_in(Platform::YouTube, &format!("{}/token", fake.url));
+    let failure = auth.call(reqwest::Method::GET, &fake.url, &[], None).await.unwrap_err();
+    assert!(failure.message.contains("client ID"), "{}", failure.message);
+    assert_eq!(auth.tokens().await.unwrap().refresh, "r1");
+}
+
+#[tokio::test]
+async fn signing_out_also_cancels_the_sign_in_at_the_platform() {
+    for (platform, token) in [(Platform::Twitch, "token=old"), (Platform::YouTube, "token=r1")] {
+        let fake = Fake::start(|_| (200, String::new())).await;
+        let auth = signed_in(platform, &format!("{}/token", fake.url));
+        auth.sign_out().await.unwrap();
+        assert!(fake.all("POST /revoke")[0].body.contains(token));
+        assert!(auth.tokens().await.is_none());
+    }
+    // Offline: gone from this PC all the same, and it says what is left to do.
+    let auth = signed_in(Platform::Twitch, "http://127.0.0.1:1/token");
+    assert!(auth.sign_out().await.unwrap_err().message.contains("Signed out on this PC"));
+    assert!(auth.tokens().await.is_none());
+}
+
+#[test]
+fn hidden_characters_cannot_fake_another_message() {
+    use crate::model::clean;
+    assert_eq!(clean("hello\n20:42 TW victim  bad\r\n\u{2028}x"), "hello 20:42 TW victim  bad x");
+    assert_eq!(clean("a\u{202e}b\u{2066}c\u{200b}d\u{feff}\u{7}"), "abcd");
+    for fine in ["今日の配信も楽しい！", "مرحبا من دبي 👋", "👨‍👩‍👧‍👦 🏴󠁧󠁢󠁥󠁮󠁧󠁿 ❤️", "می‌خواهم", "a  b"] { assert_eq!(clean(fine), fine); }
+    assert_eq!(clean(&"x".repeat(90_000)).chars().count(), 2000);
+}
+
+#[test]
+fn a_twitch_link_gives_the_channel_and_nothing_else() {
+    for link in ["host", "#Host", "@host", "twitch.tv/host", "https://www.twitch.tv/Host/", "https://www.twitch.tv/popout/host/chat?popout=", "https://www.twitch.tv/moderator/host",
+        "https://dashboard.twitch.tv/u/host/stream-manager", "https://www.twitch.tv/host/videos", "https://www.twitch.tv/embed/host/chat?parent=x", "https://www.twitch.tv/host?referrer=raid"] {
+        assert_eq!(crate::twitch::channel_name(link), "host", "{link}");
+    }
 }
 
 fn release(url: &str, version: &str, file: &str, sha256: &str) -> String {

@@ -33,9 +33,11 @@ pub fn view(app: &App) -> El<'_> {
 // ---- chat ----
 
 fn chat_screen(app: &App) -> El<'_> {
-    let mut left = column![list(app)];
+    // Warnings go above the chat, which hangs from the bottom: rows must not move under the pointer.
+    let mut left = column![];
     for p in Platform::ALL { if let Some(bar) = trouble(app, p) { left = left.push(bar); } }
-    let left = left.push(status(app)).push(composer(app)).width(Fill).height(Fill);
+    if let Some(bar) = failed(app) { left = left.push(bar); }
+    let left = left.push(list(app)).push(status(app)).push(composer(app)).width(Fill).height(Fill);
     let body: El<'_> = if app.is_small() { left.into() } else { row![left, person(app)].into() };
     column![header(app), container(body).height(Fill)].into()
 }
@@ -103,7 +105,7 @@ fn list(app: &App) -> El<'_> {
         let words = if app.find.as_ref().is_some_and(|f| !f.trim().is_empty()) { "Nothing matches." } else if waiting { "Waiting for the stream to start." } else { "No messages yet." };
         container(text(words).color(MUTED)).center(Fill).into()
     } else { scrollable(rows).anchor_bottom().width(Fill).height(Fill).into() };
-    container(mouse_area(inner).on_enter(Message::Point(true)).on_exit(Message::Point(false))).height(Fill).into()
+    container(mouse_area(inner).on_enter(Message::Point(true)).on_exit(Message::Point(false))).id("chat").height(Fill).into()
 }
 
 /// The small window has no room for a time column, so there the time goes on the same line.
@@ -158,15 +160,13 @@ fn status(app: &App) -> El<'_> {
         (1, _) => ("1 new message waiting".into(), MUTED),
         (n, _) => (format!("{n} new messages waiting"), MUTED),
     };
-    let mut all = column![].spacing(6);
-    if let Some(failed) = failed(app) { all = all.push(failed); }
-    container(all.push(text(words).size(14).color(tone))).padding([6, 16]).width(Fill).style(|_| container::background(GROUND)).into()
+    container(text(words).size(14).color(tone)).padding([6, 16]).width(Fill).style(|_| container::background(GROUND)).into()
 }
 
 fn failed(app: &App) -> Option<El<'_>> {
     if app.failed.is_empty() { return None; }
     let all = Column::with_children(app.failed.iter().rev().take(4).map(|f| text(f).color(NOTICE).into())).spacing(4).width(Fill);
-    Some(row![all, tool("Dismiss", Message::Dismiss)].spacing(10).align_y(Center).into())
+    Some(container(row![all, tool("Dismiss", Message::Dismiss)].spacing(10).align_y(Center)).padding([6, 16]).width(Fill).into())
 }
 
 fn composer(app: &App) -> El<'_> {

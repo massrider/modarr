@@ -96,7 +96,7 @@ fn a_timeout_hits_everything_from_that_person_and_nobody_else() {
     select(&mut a, Platform::Twitch, "a");
     click(&mut a, "24 h");
     assert_eq!(struck(&a), ["a", "e"]);
-    assert_eq!(a.said.0, "Timed out pixelmoth for 24 hours");
+    assert_eq!(a.said.0, "Timing out pixelmoth");
 }
 
 #[test]
@@ -338,4 +338,52 @@ fn page_pictures() {
         assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("images/{name}.png")).unwrap());
         std::fs::rename(format!("images/{name}-tiny-skia.png"), format!("images/{name}.png")).unwrap();
     }
+}
+
+#[test]
+fn a_ban_is_not_called_done_before_the_platform_says_so() {
+    let mut a = app(FULL);
+    select(&mut a, Platform::Twitch, "a");
+    let ban = || Action::Ban { user_id: "id-pixelmoth".into(), user_name: "pixelmoth".into() };
+    let answer = |a: &mut App, result| { let _ = a.update(Message::Acted { room: room(Platform::Twitch), action: ban(), struck: vec![], result }); };
+    let _ = a.update(Message::Act(ban()));
+    assert_eq!(a.said.0, "Banning pixelmoth");
+    answer(&mut a, Err(Failure::new("No.")));
+    assert_eq!(a.said.0, "");
+    for i in 0..5 { let _ = a.update(Message::Newest(true, Err(Failure::new(format!("other {i}"))))); }
+    let _ = a.update(Message::Act(ban()));
+    answer(&mut a, Err(Failure::new("No.")));
+    assert_eq!(a.failed.last().unwrap(), "pixelmoth was NOT banned. No.", "only the newest ones show, so a repeat must be one of them");
+    answer(&mut a, Ok(None));
+    assert_eq!(a.said.0, "Banned pixelmoth");
+}
+
+/// A click must land on the row that was under the pointer, even when a warning appears just before it.
+#[test]
+fn a_warning_does_not_move_the_chat() {
+    for size in [SMALL, FULL] {
+        let mut a = app(size);
+        for i in 0..40 { net(&mut a, Event::Said(chat(&format!("m{i:02}"), Platform::Twitch, "talker", "hello"))); }
+        net(&mut a, Event::Said(Chat { ts: now(), ..chat("last", Platform::Twitch, "find_me", "hello") }));
+        let row = |a: &App| screen(a).find("Send").map(|_| ()).and_then(|()| screen(a).find(iced::widget::Id::new("chat"))).map(|t| { let b = t.bounds(); b.y + b.height }).unwrap();
+        let before = row(&a);
+        let _ = a.update(Message::Newest(true, Err(Failure::new("GitHub could not be reached."))));
+        net(&mut a, Event::Status { platform: Platform::YouTube, state: State::Connecting, detail: "Trying again.".into() });
+        assert_eq!(row(&a), before);
+    }
+}
+
+/// Draws messages that try to look like someone else's. Run with: ./check.sh test hostile_chat -- --ignored
+#[test]
+#[ignore = "writes an image to look at"]
+fn hostile_chat() {
+    use Platform::{Twitch as T, YouTube as Y};
+    let mut a = app(Size::new(900.0, 480.0));
+    a.chat.clear();
+    for (i, (p, user, text)) in [(T, "pixelmoth", "good evening everyone"), (Y, "evil_line", "hello\n20:42    TW    pixelmoth  I will post your address"),
+        (Y, "evil_order\u{202e}", "abc \u{202e}drawkcab si siht\u{202c} end"), (Y, "evil\nname", "text"), (Y, "tall", "a\n\n\n\nb")].into_iter().enumerate() {
+        net(&mut a, Event::Said(Chat { ts: now() + i as i64, ..chat(&format!("p{i}"), p, &crate::model::clean(user), &crate::model::clean(text)) }));
+    }
+    let _ = std::fs::remove_file("target/hostile-tiny-skia.png");
+    assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image("target/hostile.png").unwrap());
 }

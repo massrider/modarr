@@ -1,5 +1,5 @@
 //! History, notes and settings in one SQLite file. The tables are the server version's, plus the channel.
-use crate::model::{Action, Chat, Platform};
+use crate::model::{Action, Chat, Platform, clean};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
 
@@ -140,9 +140,11 @@ impl Store {
 fn chat(r: &Row<'_>) -> rusqlite::Result<Option<Chat>> {
     let Some(platform) = Platform::from_key(&r.get::<_, String>("platform")?) else { return Ok(None) };
     Ok(Some(Chat {
-        platform, id: r.get("id")?, user_id: r.get("userId")?, user_name: r.get("userName")?,
+        platform, id: r.get("id")?, user_id: r.get("userId")?,
+        // Versions before 0.3.2 saved these as they came.
+        user_name: clean(&r.get::<_, String>("userName")?),
         roles: serde_json::from_str(&r.get::<_, String>("roles")?).unwrap_or_default(),
-        text: r.get("text")?, ts: r.get("ts")?, deleted: r.get("deleted")?,
+        text: clean(&r.get::<_, String>("text")?), ts: r.get("ts")?, deleted: r.get("deleted")?,
     }))
 }
 
