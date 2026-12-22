@@ -19,6 +19,8 @@
 
 Modarr is a free, open source desktop app for Windows that puts Twitch and YouTube chat in one list, with delete, timeout and ban one click away. It works with any channel you moderate.
 
+Twitch and YouTube are the first two platforms. **More are planned.**
+
 > [!NOTE]
 > Modarr is new. Try a timeout on a test account before you rely on it during a stream, and please [report anything odd](https://github.com/massrider/modarr/issues).
 
@@ -43,6 +45,10 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 <div align="center">
 <img src="images/small.png" alt="Modarr's small window with the mod buttons open under a message" width="320">
 </div>
+
+## Planned
+
+- Support for more streaming platforms. There is no date yet. If you want a particular one, [open an issue](https://github.com/massrider/modarr/issues).
 
 ## Setup
 
