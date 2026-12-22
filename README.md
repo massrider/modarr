@@ -1,41 +1,116 @@
+<div align="center">
+
+<img src="images/icon.png" alt="Modarr" width="96">
+
 # Modarr
 
-One window for Twitch and YouTube live chat, with the tools to moderate both. For Windows.
+**Moderate Twitch and YouTube live chat from one window.**
 
-**[Download Modarr.exe](https://github.com/massrider/modarr/releases/latest/download/Modarr.exe)**
+[![Latest release](https://img.shields.io/github/v/release/massrider/modarr?label=release&color=66b5ff)](https://github.com/massrider/modarr/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/massrider/modarr/Modarr.exe?label=downloads&color=66b5ff)](https://github.com/massrider/modarr/releases)
+[![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-66b5ff)](#download)
 
-There is nothing to install. Windows may warn you because the app isn't signed: click **More info**, then **Run anyway**.
+[Download](#download) • [Features](#features) • [Setup](#setup) • [FAQ](#faq) • [Report a bug](https://github.com/massrider/modarr/issues)
 
-## Start
+<img src="images/full.png" alt="Modarr's main window: Twitch and YouTube chat in one list, with one person's messages and the mod tools beside it" width="95%">
 
-1. Enter the channel you moderate, for Twitch, YouTube or both.
-2. **Twitch:** needs a client ID once, see below. Then sign in to read and moderate chat. You need to be a moderator there.
-3. **YouTube:** chat shows up right away. To delete, time out and ban, see below.
+</div>
 
-Click a message to act on it. A ban needs you to hold the button down.
+Modarr is a free desktop app for Windows that puts Twitch and YouTube chat in one list, with delete, timeout and ban one click away. It works with any channel you moderate.
 
-## Twitch client ID
+> [!NOTE]
+> Modarr is new. Try a timeout on a test account before you rely on it during a stream, and please [report anything odd](https://github.com/massrider/modarr/issues).
 
-1. In the [Twitch developer console](https://dev.twitch.tv/console/apps), click **Register Your Application**. Your Twitch account needs two-factor authentication.
-2. Pick a name nobody else uses and any category, use `http://localhost` as the redirect URL, and choose the client type **Public**.
-3. Copy the client ID into Modarr under **Connections**, then sign in. There is no secret to enter.
+## Download
 
-## YouTube mod actions
+**[Download Modarr.exe](https://github.com/massrider/modarr/releases/latest/download/Modarr.exe)** and open it. There is no installer.
 
-Google wants each person to have their own (free) Google app for this:
+Windows may show a "Windows protected your PC" message because the app isn't signed. Click **More info**, then **Run anyway**.
 
-1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and turn on **YouTube Data API v3**.
+## Features
+
+- Twitch and YouTube chat in one list
+- Delete messages, time people out for 1 minute to 24 hours, or ban them
+- Bans need a short hold, so a stray click never bans anyone
+- See someone's recent messages, your notes on them and what you did before
+- Chat holds still while you point at it, so you always click the right message
+- Send a message to one chat or both
+- Find messages by name or text
+- Small window that can stay on top of your game
+- One-click updates
+
+<div align="center">
+<img src="images/small.png" alt="Modarr's small window with the mod buttons open under a message" width="320">
+</div>
+
+## Setup
+
+Open **Connections** and enter the channel you moderate. What else you need depends on the platform:
+
+| | Read chat | Moderate and send |
+|---|---|---|
+| **Twitch** | Client ID and sign-in | Same sign-in, as a moderator of the channel |
+| **YouTube** | Nothing | Google client ID, secret and sign-in, as a moderator of the channel |
+
+### Twitch
+
+1. Open the [Twitch developer console](https://dev.twitch.tv/console/apps) and click **Register Your Application**. Twitch asks for two-factor authentication first.
+2. Enter a name nobody else uses, set the redirect URL to `http://localhost`, pick any category and choose the client type **Public**.
+3. Copy the client ID into Modarr and click **Sign in to Twitch**.
+
+### YouTube
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable **YouTube Data API v3**.
 2. Set up the OAuth consent screen and add your own Google account as a test user.
 3. Create an OAuth client of the type **Desktop app**.
-4. Put its client ID and secret in Modarr under **Connections**, then sign in.
+4. Copy the client ID and secret into Modarr and click **Sign in to YouTube**.
 
-Google gives you 10,000 units a day. A ban or timeout uses 200; deleting or sending uses 20. While your project is in "Testing", you sign in again every 7 days.
+## FAQ
 
-## Good to know
+<details>
+<summary><b>Why do I need my own client IDs?</b></summary>
+<br>
 
-- YouTube chat is read from the public chat page, not through YouTube's API. YouTube's terms don't allow automated reading of its pages, and it can stop working when the page changes. Use it at your own risk.
-- Your sign-ins stay on your PC, in Windows Credential Manager. Chat history (90 days) and notes are in `%APPDATA%\Modarr`.
-- Modarr asks GitHub once a day whether there is a newer version. It updates only when you click **Update**.
-- Not connected to Twitch, YouTube or Google.
+Twitch and Google use them to know which app is asking. With your own, you don't share limits with anyone else. Both are free.
+</details>
 
-The font is Atkinson Hyperlegible Next. Licenses for it and for the libraries inside are in `LICENSES.txt` with each release.
+<details>
+<summary><b>How many YouTube actions do I get a day?</b></summary>
+<br>
+
+Google gives each project 10,000 units a day. A ban or timeout costs 200, and deleting or sending a message costs 20. That is about 50 bans, or 500 deleted messages. Reading chat costs nothing.
+</details>
+
+<details>
+<summary><b>Why does YouTube ask me to sign in every week?</b></summary>
+<br>
+
+Google ends sign-ins after 7 days while your project is in "Testing". Chat keeps working; only mod actions and sending stop until you sign in again.
+</details>
+
+<details>
+<summary><b>How does Modarr read YouTube chat?</b></summary>
+<br>
+
+From the public chat page, not through YouTube's API. YouTube's terms don't allow automated reading of its pages, and it can stop working when the page changes. Use it at your own risk.
+</details>
+
+<details>
+<summary><b>Where is my data?</b></summary>
+<br>
+
+On your PC. Sign-ins are in Windows Credential Manager. Settings, notes and 90 days of chat are in `%APPDATA%\Modarr`. Modarr talks to Twitch, YouTube and Google, and asks GitHub once a day whether there is a new version.
+</details>
+
+<details>
+<summary><b>Will an update delete my settings?</b></summary>
+<br>
+
+No. An update only replaces `Modarr.exe`.
+</details>
+
+## Credits
+
+Built with [Rust](https://www.rust-lang.org/) and [iced](https://github.com/iced-rs/iced). The font is [Atkinson Hyperlegible Next](https://www.brailleinstitute.org/freefont/). Licenses for everything inside are in `LICENSES.txt`, attached to each release.
+
+Modarr is not affiliated with Twitch, YouTube or Google.
