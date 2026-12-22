@@ -1,0 +1,335 @@
+//! What the screens look like. Colours and layout follow the design canvas.
+use crate::app::{App, DAILY_UNITS, FULL, Field, HOLD, Message, SMALL, Screen, Tab, Update, is_today, length};
+use crate::model::{Action, Chat, Platform, State};
+use crate::store::Logged;
+use crate::update::VERSION;
+use iced::widget::{Column, button, column, container, image, mouse_area, progress_bar, rich_text, row, scrollable, space, span, stack, text, text_input, toggler};
+use iced::{Border, Center, Color, Element, Fill, Font, Padding, Theme, color, font};
+
+pub const REGULAR: Font = Font::with_name("Atkinson Hyperlegible Next");
+pub const BOLD: Font = Font { weight: font::Weight::Bold, ..REGULAR };
+const GROUND: Color = color!(0x151517);
+const PANEL: Color = color!(0x1c1c1f);
+const RAISED: Color = color!(0x28282c);
+const CONTROL: Color = color!(0x2d2d32);
+const EDGE: Color = color!(0x38383d);
+const LINE: Color = color!(0x4c4c53);
+const TEXT: Color = color!(0xececee);
+const MUTED: Color = color!(0xababb3);
+const ACCENT: Color = color!(0x66b5ff);
+const ON_ACCENT: Color = color!(0x071a2c);
+const LIVE: Color = color!(0xff3b45);
+const NOTICE: Color = color!(0xf0c063);
+
+type El<'a> = Element<'a, Message>;
+
+fn tint(p: Platform) -> Color { match p { Platform::Twitch => color!(0xbda4ff), Platform::YouTube => color!(0xff9d97) } }
+
+pub fn view(app: &App) -> El<'_> {
+    let screen = match app.screen { Screen::Connections => connections(app), Screen::Chat => chat_screen(app) };
+    container(screen).width(Fill).height(Fill).style(|_| container::background(GROUND).color(TEXT)).into()
+}
+
+// ---- chat ----
+
+fn chat_screen(app: &App) -> El<'_> {
+    let mut left = column![list(app)];
+    for p in Platform::ALL { if let Some(bar) = trouble(app, p) { left = left.push(bar); } }
+    let left = left.push(status(app)).push(composer(app)).width(Fill).height(Fill);
+    let body: El<'_> = if app.is_small() { left.into() } else { row![left, person(app)].into() };
+    column![header(app), container(body).height(Fill)].into()
+}
+
+fn header(app: &App) -> El<'_> {
+    let small = app.is_small();
+    let mut bar = row![image(app.icon.clone()).width(24).height(24)].spacing(if small { 10 } else { 12 }).align_y(Center);
+    if !small { bar = bar.push(text("Modarr").font(BOLD).size(18)); }
+    for p in Platform::ALL {
+        let link = app.link(p);
+        let mut label = row![text(p.name()).font(BOLD).size(15).color(if link.hidden { MUTED } else { tint(p) }), dot(link.state)].spacing(7).align_y(Center);
+        if link.hidden { label = label.push(text("hidden").size(14).color(MUTED)); }
+        bar = bar.push(button(label).padding(if small { [8, 4] } else { [8, 12] }).style(if small { bare } else { control }).on_press(Message::ToggleShow(p)));
+    }
+    bar = bar.push(space().width(Fill));
+    if matches!(app.update, Update::Ready(_) | Update::Installing(_)) { bar = bar.push(update(app)); }
+    if !small {
+        if let Some(find) = &app.find { bar = bar.push(input("Name or text", find).id("find").on_input(Message::Find).width(220)); }
+        bar = bar.push(tool(if app.find.is_some() { "Close" } else { "Find" }, Message::ToggleFind));
+    }
+    bar = bar.push(toggler(app.pinned).label(if small { "Top" } else { "Stay on top" }).text_size(15).size(22).spacing(8).on_toggle(|_| Message::TogglePin).style(switch));
+    if small { bar = bar.push(tool("Full", Message::Resize(FULL))); }
+    else { bar = bar.push(tool("Connections", Message::Open(Screen::Connections))).push(tool("Small window", Message::Resize(SMALL))); }
+    container(bar).padding(if small { [8, 10] } else { [10, 16] }).width(Fill).style(|_| container::background(PANEL)).into()
+}
+
+/// The button when there is something to get, or what is going on.
+fn update(app: &App) -> El<'_> {
+    let quiet = |words: String| text(words).size(15).color(MUTED).into();
+    match &app.update {
+        Update::Unknown => tool("Check for updates", Message::LookForUpdate(true)),
+        Update::Looking => quiet("Checking.".into()),
+        Update::Newest => quiet("This is the newest version.".into()),
+        Update::Installing(_) => quiet("Updating.".into()),
+        Update::Ready(new) => {
+            let label = if app.is_small() && app.screen == Screen::Chat { "Update".into() } else { format!("Update to {}", new.version) };
+            button(text(label).font(BOLD).size(15)).padding([8, 12]).style(primary).on_press(Message::Update).into()
+        }
+    }
+}
+
+/// A red dot means live, amber means trouble, and a grey ring means nothing is running.
+fn dot<'a>(state: State) -> El<'a> {
+    let (fill, edge) = match state {
+        State::Live => (LIVE, LIVE),
+        State::Connecting | State::Problem => (NOTICE, NOTICE),
+        State::Off | State::Waiting | State::Ended => (Color::TRANSPARENT, MUTED),
+    };
+    container(space().width(9).height(9)).style(move |_| container::background(fill).border(Border { color: edge, width: 1.5, radius: 4.5.into() })).into()
+}
+
+/// Shown above the message box when a chat needs attention.
+fn trouble(app: &App, p: Platform) -> Option<El<'_>> {
+    let link = app.link(p);
+    if link.hidden || matches!(link.state, State::Live | State::Waiting) || link.detail.is_empty() { return None; }
+    let words = text(format!("{}: {}", p.name(), link.detail)).size(14).color(NOTICE).width(Fill);
+    Some(container(row![words, tool("Connections", Message::Open(Screen::Connections))].spacing(10).align_y(Center)).padding([6, 14]).width(Fill).style(|_| container::background(PANEL)).into())
+}
+
+fn list(app: &App) -> El<'_> {
+    let rows = Column::with_children(app.rows().map(|c| line(app, c))).width(Fill).padding([6, 0]);
+    let empty = app.rows().next().is_none();
+    let inner: El<'_> = if empty {
+        let waiting = Platform::ALL.into_iter().any(|p| app.link(p).state == State::Waiting);
+        let words = if app.find.as_ref().is_some_and(|f| !f.trim().is_empty()) { "Nothing matches." } else if waiting { "Waiting for the stream to start." } else { "No messages yet." };
+        container(text(words).color(MUTED)).center(Fill).into()
+    } else { scrollable(rows).anchor_bottom().width(Fill).height(Fill).into() };
+    container(mouse_area(inner).on_enter(Message::Point(true)).on_exit(Message::Point(false))).height(Fill).into()
+}
+
+/// The small window has no room for a time column, so there the time goes on the same line.
+fn words<'a>(c: &'a Chat, name: Color, with_time: bool) -> El<'a> {
+    let time = if with_time { format!("{}  ", clock(c.ts)) } else { String::new() };
+    rich_text::<(), Message, Theme, iced::Renderer>([
+        span(time).size(14).color(MUTED),
+        span(&*c.user_name).font(BOLD).color(name), span("  "),
+        span(&*c.text).color(if c.deleted { MUTED } else { TEXT }).strikethrough(c.deleted),
+    ]).size(16).width(Fill).into()
+}
+
+fn line<'a>(app: &'a App, c: &'a Chat) -> El<'a> {
+    let small = app.is_small();
+    let open = app.selected.as_ref().is_some_and(|s| (s.platform, &s.id) == (c.platform, &c.id));
+    let content: El<'_> = if small { words(c, tint(c.platform), true) } else {
+        let tag = match c.platform { Platform::Twitch => "TW", Platform::YouTube => "YT" };
+        row![text(clock(c.ts)).size(14).color(MUTED).width(44), text(tag).font(BOLD).size(14).color(tint(c.platform)).width(28), words(c, Color::WHITE, false)].spacing(8).align_y(Center).into()
+    };
+    let line = button(content).width(Fill).padding(if small { [6, 14] } else { [6, 16] }).style(move |_, status| button::Style {
+        background: match status { _ if open => Some(RAISED.into()), button::Status::Hovered => Some(color!(0x202024).into()), _ => None },
+        text_color: TEXT, ..button::Style::default()
+    }).on_press(Message::Select((c.platform, c.id.clone())));
+    if !(open && small) { return line.into(); }
+    let tools = row![delete(c), action("10 min", timeout(c, 600)), container(ban(app)).width(Fill)].spacing(8);
+    container(column![line, container(tools).padding(Padding { top: 4.0, right: 14.0, bottom: 12.0, left: 14.0 })]).style(|_| container::background(RAISED)).into()
+}
+
+fn timeout(c: &Chat, seconds: u32) -> Message { Message::Act(Action::Timeout { user_id: c.user_id.clone(), user_name: c.user_name.clone(), seconds }) }
+fn action<'a>(label: &'a str, message: Message) -> El<'a> { button(text(label).width(Fill).center()).width(Fill).padding(11).style(control).on_press(message).into() }
+fn delete<'a>(c: &Chat) -> El<'a> {
+    let label = if c.deleted { "Deleted" } else { "Delete" };
+    button(text(label).width(Fill).center()).width(Fill).padding(11).style(control).on_press_maybe((!c.deleted).then(|| Message::Act(Action::Delete { message: c.clone() }))).into()
+}
+
+/// Fills while it is held, and bans only when it is full.
+fn ban(app: &App) -> El<'_> {
+    let held = app.hold.map_or(0.0, |at| at.elapsed().as_secs_f32() / HOLD.as_secs_f32());
+    let label = if app.hold.is_some() { "Keep holding" } else { "Hold to ban" };
+    mouse_area(stack![
+        progress_bar(0.0..=1.0, held).girth(44).style(|_| progress_bar::Style {
+            background: color!(0x2c1a17).into(), bar: color!(0xb93425).into(), border: Border { color: color!(0xd9503f), width: 1.0, radius: 6.into() },
+        }),
+        container(text(label).font(BOLD).color(Color::WHITE)).center_x(Fill).center_y(44),
+    ]).on_press(Message::HoldStart).on_release(Message::HoldEnd).on_exit(Message::HoldEnd).into()
+}
+
+fn status(app: &App) -> El<'_> {
+    let (words, tone) = match (app.waiting.len(), &app.said) {
+        (_, (said, true)) => (said.clone(), NOTICE),
+        (0, (said, false)) => (said.clone(), MUTED),
+        (1, _) => ("1 new message waiting".into(), MUTED),
+        (n, _) => (format!("{n} new messages waiting"), MUTED),
+    };
+    let mut all = column![].spacing(6);
+    if let Some(failed) = failed(app) { all = all.push(failed); }
+    container(all.push(text(words).size(14).color(tone))).padding([6, 16]).width(Fill).style(|_| container::background(GROUND)).into()
+}
+
+fn failed(app: &App) -> Option<El<'_>> {
+    if app.failed.is_empty() { return None; }
+    let all = Column::with_children(app.failed.iter().rev().take(4).map(|f| text(f).color(NOTICE).into())).spacing(4).width(Fill);
+    Some(row![all, tool("Dismiss", Message::Dismiss)].spacing(10).align_y(Center).into())
+}
+
+fn composer(app: &App) -> El<'_> {
+    let ready = Platform::ALL.into_iter().any(|p| app.can_send(p));
+    let hint = if ready { "Send a message" } else { "Sign in to send messages" };
+    let mut bar = row![].spacing(8).align_y(Center);
+    for p in Platform::ALL.into_iter().filter(|p| app.can_send(*p)) {
+        let on = app.link(p).target;
+        let name = if app.is_small() { if p == Platform::Twitch { "TW" } else { "YT" } } else { p.name() };
+        bar = bar.push(button(text(name).font(BOLD).size(14)).padding([11, 12]).style(chosen(on)).on_press(Message::ToggleTarget(p)));
+    }
+    let mut field = input(hint, &app.draft);
+    if ready { field = field.on_input(Message::Draft).on_submit(Message::Send); }
+    let send = button(text("Send").font(BOLD)).padding([10, 18]).style(primary).on_press_maybe((ready && !app.draft.trim().is_empty()).then_some(Message::Send));
+    container(bar.push(field).push(send)).padding([10, 14]).width(Fill).style(|_| container::background(PANEL)).into()
+}
+
+// ---- one person ----
+
+fn person(app: &App) -> El<'_> {
+    let inner: El<'_> = match &app.selected {
+        None => container(text("Pick a message to see who wrote it.").color(MUTED)).center(Fill).into(),
+        Some(c) => {
+            let mut about = row![text(c.platform.name()).font(BOLD).color(tint(c.platform))].spacing(8);
+            for role in &c.roles { about = about.push(text(role).color(MUTED)); }
+            let mut top = column![text(&*c.user_name).font(BOLD).size(26), about].spacing(2);
+            if let Some(r) = &app.person.restriction { top = top.push(text(restricted(r)).font(BOLD).color(NOTICE)); }
+            let quote = container(text(&*c.text).color(if c.deleted { MUTED } else { TEXT })).padding([10, 12]).width(Fill).style(|_| container::background(RAISED).border(Border { radius: 6.into(), ..Border::default() }));
+            let times = row([(60, "1 min"), (600, "10 min"), (3600, "1 hour"), (86_400, "24 h")].map(|(s, label)| action(label, timeout(c, s)))).spacing(8);
+            let tabs = row([(Tab::Messages, "Messages"), (Tab::Notes, "Notes"), (Tab::Actions, "Actions")].map(|(tab, label)|
+                button(text(label).font(BOLD).size(15).width(Fill).center()).width(Fill).padding(9).style(segment(app.tab == tab)).on_press(Message::Tab(tab)).into()));
+            let tabs = container(tabs).padding(4).style(|_| container::background(GROUND).border(Border { radius: 8.into(), ..Border::default() }));
+            let list = match app.tab { Tab::Messages => messages(app), Tab::Notes => notes(app), Tab::Actions => actions(app) };
+            column![top, quote, delete(c), column![text("Time out for").size(14).color(MUTED), times].spacing(6), ban(app), tabs, scrollable(container(list).padding(Padding::ZERO.right(16))).width(Fill).height(Fill)].spacing(14).into()
+        }
+    };
+    container(inner).padding(18).width(372).height(Fill).style(|_| container::background(PANEL)).into()
+}
+
+fn restricted(r: &Logged) -> String {
+    if r.action == "ban" { return "Banned".into(); }
+    let until = r.ts + i64::from(r.seconds.unwrap_or(0)) * 1000;
+    format!("Timed out until {}", clock(until))
+}
+
+fn messages(app: &App) -> El<'_> {
+    Column::with_children(app.person.messages.iter().map(|m| row![
+        text(when(m.ts)).size(14).color(MUTED).width(if is_today(m.ts) { 44 } else { 96 }),
+        rich_text::<(), Message, Theme, iced::Renderer>([span(&*m.text).color(if m.deleted { MUTED } else { TEXT }).strikethrough(m.deleted)]).width(Fill),
+    ].spacing(8).padding([6, 0]).into())).into()
+}
+
+fn notes(app: &App) -> El<'_> {
+    let save = button(text("Save").font(BOLD)).padding([10, 16]).style(control).on_press_maybe((!app.note.trim().is_empty()).then_some(Message::SaveNote));
+    let mut all = column![row![input("Note about this person", &app.note).on_input(Message::NoteDraft).on_submit(Message::SaveNote), save].spacing(8)].spacing(10);
+    for n in &app.person.notes {
+        all = all.push(row![column![text(&*n.text), text(when(n.ts)).size(14).color(MUTED)].width(Fill), tool("Remove", Message::DeleteNote(n.id))].spacing(8).align_y(Center));
+    }
+    all.into()
+}
+
+fn actions(app: &App) -> El<'_> {
+    if app.person.actions.is_empty() { return text("Deletes, timeouts and bans show up here.").color(MUTED).into(); }
+    Column::with_children(app.person.actions.iter().map(|a| {
+        let what = match a.action.as_str() {
+            "delete" => format!("Deleted: {}", a.text.as_deref().unwrap_or_default()),
+            "timeout" => format!("Timed out for {}", length(a.seconds.unwrap_or(0))),
+            "ban" => "Banned".into(),
+            _ => "Restriction lifted".to_owned(),
+        };
+        let (what, tone) = match &a.error { Some(e) => (format!("Failed: {what}. {e}"), NOTICE), None => (what, TEXT) };
+        let mut line = row![column![text(what).color(tone), text(when(a.ts)).size(14).color(MUTED)].width(Fill)].spacing(8).align_y(Center);
+        if app.can_lift(a) {
+            line = line.push(tool("Lift it", Message::Act(Action::Lift { user_id: a.user_id.clone(), user_name: a.user_name.clone(), external_id: a.external_id.clone() })));
+        }
+        line.into()
+    })).spacing(12).into()
+}
+
+// ---- connections ----
+
+fn connections(app: &App) -> El<'_> {
+    let first = app.is_first_open();
+    let title = row![image(app.icon.clone()).width(34).height(34), text(if first { "Modarr" } else { "Connections" }).font(BOLD).size(28)].spacing(12).align_y(Center);
+    let done = button(text(if first { "Open chat" } else { "Done" }).font(BOLD)).padding([12, 24]).style(primary).on_press(Message::Open(Screen::Chat));
+    let left = DAILY_UNITS.saturating_sub(app.units) / 200;
+    let youtube = section(app, Platform::YouTube, "youtube.com/@name", Field::YouTubeChannel, &app.fields.youtube,
+        if app.link(Platform::YouTube).account.is_some() { format!("Enough left today for about {left} bans or timeouts. This counts only what this app used.") }
+        else { "Chat works without signing in. Sign in to delete, time out and ban.".into() });
+    let secret = if app.has_google_secret() { "Saved. Enter a new one to replace it." } else { "Needed once, to sign in" };
+    let twitch_app = column![
+        text("Your Twitch app").font(BOLD),
+        text("Twitch wants to know which app is asking. How to make one: github.com/massrider/modarr").size(14).color(MUTED),
+        labelled("Client ID", input("Client ID", &app.fields.twitch_id).on_input(|t| Message::Edit(Field::TwitchId, t)).on_submit(Message::Connect(Platform::Twitch)).into()),
+    ].spacing(8);
+    let google = column![
+        text("Your Google app").font(BOLD),
+        text("Google wants each person to have their own for this. How to make one: github.com/massrider/modarr").size(14).color(MUTED),
+        row![
+            labelled("Client ID", input("Client ID", &app.fields.google_id).on_input(|t| Message::Edit(Field::GoogleId, t)).into()),
+            labelled("Client secret", input(secret, &app.fields.google_secret).secure(true).on_input(|t| Message::Edit(Field::GoogleSecret, t)).into()),
+        ].spacing(12),
+    ].spacing(8);
+    let twitch = section(app, Platform::Twitch, "Channel name", Field::TwitchChannel, &app.fields.twitch, if app.link(Platform::Twitch).account.is_some() { String::new() } else { "Sign in to read and moderate Twitch chat.".into() });
+    let rule = || container(space().width(Fill).height(1)).style(|_| container::background(EDGE));
+    let about = row![text(format!("Modarr {VERSION}")).color(MUTED), space().width(Fill), update(app)].align_y(Center);
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app)).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
+    scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
+}
+
+fn section<'a>(app: &'a App, p: Platform, hint: &'a str, field: Field, value: &'a str, why: String) -> El<'a> {
+    let link = app.link(p);
+    let state = match (link.state, link.detail.is_empty()) { (State::Live, _) => "Reading chat.".to_owned(), (_, false) => link.detail.clone(), _ => "Not connected.".into() };
+    let channel = row![
+        labelled("Channel", input(hint, value).on_input(move |t| Message::Edit(field, t)).on_submit(Message::Connect(p)).into()),
+        button(text(if matches!(link.state, State::Off | State::Ended | State::Problem) { "Connect" } else { "Reconnect" })).padding([12, 18]).style(control).on_press(Message::Connect(p)),
+    ].spacing(10).align_y(iced::Bottom);
+    let who = match &link.account { Some(name) => format!("Signed in as {name}."), None => "Not signed in.".into() };
+    let mut sign = row![text(who).width(Fill)].spacing(10).align_y(Center);
+    sign = match link.account {
+        Some(_) => sign.push(tool("Sign out", Message::SignOut(p))).push(tool("Sign in again", Message::SignIn(p))),
+        None => sign.push(button(text(format!("Sign in to {}", p.name())).font(BOLD)).padding([11, 18]).style(primary).on_press(Message::SignIn(p))),
+    };
+    let mut all = column![text(p.name()).font(BOLD).size(20).color(tint(p)), row![dot(link.state), text(state).color(MUTED)].spacing(8).align_y(Center), channel, sign].spacing(10);
+    if let Some(note) = &link.signing { all = all.push(text(note).color(NOTICE)); }
+    if !why.is_empty() { all = all.push(text(why).size(14).color(MUTED)); }
+    all.into()
+}
+
+fn labelled<'a>(label: &'a str, field: El<'a>) -> El<'a> { column![text(label).size(14).color(MUTED), field].spacing(6).width(Fill).into() }
+
+// ---- small pieces ----
+
+fn local(ts: i64) -> chrono::DateTime<chrono::Local> { chrono::DateTime::from_timestamp_millis(ts).unwrap_or_default().into() }
+fn clock(ts: i64) -> String { local(ts).format("%H:%M").to_string() }
+fn when(ts: i64) -> String { if is_today(ts) { clock(ts) } else { local(ts).format("%b %-d %H:%M").to_string() } }
+
+fn input<'a>(hint: &str, value: &str) -> text_input::TextInput<'a, Message> {
+    text_input(hint, value).padding([11, 12]).style(|_, status| text_input::Style {
+        background: GROUND.into(), icon: MUTED, placeholder: MUTED, value: TEXT, selection: color!(0x2f5f8f),
+        border: Border { color: if matches!(status, text_input::Status::Focused { .. }) { ACCENT } else { LINE }, width: 1.0, radius: 6.into() },
+    })
+}
+fn tool<'a>(label: &'a str, message: Message) -> El<'a> { button(text(label).size(15)).padding([8, 12]).style(control).on_press(message).into() }
+
+fn control(_: &Theme, status: button::Status) -> button::Style {
+    let (edge, words) = match status { button::Status::Hovered => (MUTED, TEXT), button::Status::Disabled => (EDGE, MUTED), _ => (LINE, TEXT) };
+    button::Style { background: Some(CONTROL.into()), text_color: words, border: Border { color: edge, width: 1.0, radius: 6.into() }, ..button::Style::default() }
+}
+fn bare(_: &Theme, status: button::Status) -> button::Style {
+    button::Style { background: (status == button::Status::Hovered).then(|| RAISED.into()), text_color: TEXT, border: Border { radius: 6.into(), ..Border::default() }, ..button::Style::default() }
+}
+fn primary(_: &Theme, status: button::Status) -> button::Style {
+    let (fill, words) = match status { button::Status::Hovered => (color!(0x8cc7ff), ON_ACCENT), button::Status::Disabled => (CONTROL, MUTED), _ => (ACCENT, ON_ACCENT) };
+    button::Style { background: Some(fill.into()), text_color: words, border: Border { radius: 6.into(), ..Border::default() }, ..button::Style::default() }
+}
+fn chosen(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| if on { button::Style { background: Some(color!(0x1d3247).into()), text_color: Color::WHITE, border: Border { color: ACCENT, width: 1.0, radius: 6.into() }, ..button::Style::default() } } else { button::Style { text_color: MUTED, ..control(theme, status) } }
+}
+fn segment(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| button::Style { background: on.then(|| EDGE.into()), text_color: if on { Color::WHITE } else { MUTED }, ..bare(theme, status) }
+}
+fn switch(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let (toggler::Status::Active { is_toggled } | toggler::Status::Hovered { is_toggled } | toggler::Status::Disabled { is_toggled }) = status;
+    toggler::Style { background: if is_toggled { color!(0x2f7fc4) } else { color!(0x5a5a62) }.into(), foreground: Color::WHITE.into(), text_color: Some(TEXT), background_border_width: 0.0, foreground_border_width: 0.0, ..toggler::default(theme, status) }
+}

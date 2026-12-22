@@ -1,0 +1,341 @@
+//! Tests that click through the real screens. Nothing here reaches a platform.
+use crate::app::{App, FULL, Field, HOLD, Message, SMALL, Screen, Tab};
+use crate::auth::{MemoryVault, Tokens, Vault};
+use crate::model::{Action, Chat, Event, Failure, Platform, State};
+use crate::store::{Room, Store, now};
+use crate::view::{REGULAR, view};
+use iced::{Size, Theme};
+use iced_test::Simulator;
+use std::{sync::Arc, time::Instant};
+
+fn chat(id: &str, platform: Platform, user: &str, text: &str) -> Chat {
+    Chat { platform, id: id.into(), user_id: format!("id-{user}"), user_name: user.into(), roles: vec![], text: text.into(), ts: now() - 60_000 + id.bytes().map(i64::from).sum::<i64>(), deleted: false }
+}
+fn settings() -> iced::Settings { iced::Settings { default_font: REGULAR, fonts: crate::FONTS.map(Into::into).to_vec(), ..iced::Settings::default() } }
+
+/// Signed in to both, with both chats live.
+fn app(size: Size) -> App {
+    let vault = Arc::new(MemoryVault::default());
+    for p in Platform::ALL { vault.save(p.key(), Some(&serde_json::to_string(&Tokens { access: "a".into(), refresh: "r".into(), account_id: "1".into(), account_name: "mod_account".into() }).unwrap())).unwrap(); }
+    let store = Store::in_memory();
+    for (name, value) in [("opened", "1"), ("twitchClientId", "cid"), ("twitchChannel", "Host"), ("youtubeChannel", "youtube.com/@Host")] { store.set(name, value).unwrap(); }
+    let mut a = App::new(store, vault, None);
+    a.browse = |url| panic!("a test tried to open {url}");
+    let _ = a.update(Message::Resized(size));
+    for platform in Platform::ALL { net(&mut a, Event::Status { platform, state: State::Live, detail: String::new() }); }
+    for (id, p, user, text) in [("a", Platform::Twitch, "pixelmoth", "that last round was unreal 🔥🔥"), ("b", Platform::YouTube, "Marcy Dunn", "audio is a little quiet for me 🎧"),
+        ("c", Platform::Twitch, "free_viewz_bot", "buy cheap viewers at sketchy-views dot example"), ("d", Platform::YouTube, "さくら", "今日の配信も楽しい！😂"),
+        ("e", Platform::Twitch, "pixelmoth", "family watch party tonight 👨‍👩‍👧‍👦"), ("f", Platform::YouTube, "سارة", "مرحبا من دبي 👋"), ("g", Platform::Twitch, "Il1O0_lookalike", "can you tell I l 1 O 0 apart here?")] {
+        net(&mut a, Event::Said(chat(id, p, user, text)));
+    }
+    a
+}
+fn net(a: &mut App, event: Event) {
+    let platform = match &event { Event::Said(c) => c.platform, Event::Deleted { platform, .. } | Event::UserCleared { platform, .. } | Event::Status { platform, .. } | Event::ChatCleared(platform) => *platform, Event::Spent(_) => Platform::YouTube };
+    let run = a.link(platform).run;
+    let _ = a.update(Message::Net((platform, run), event));
+}
+fn room(platform: Platform) -> Room {
+    Room { platform, channel: match platform { Platform::Twitch => "host", Platform::YouTube => "@host" }.into() }
+}
+fn select(a: &mut App, p: Platform, id: &str) { let _ = a.update(Message::Select((p, id.into()))); }
+fn screen(a: &App) -> Simulator<'_, Message> { Simulator::with_size(settings(), a.size, view(a)) }
+fn click(a: &mut App, label: &str) {
+    let mut ui = screen(a);
+    ui.click(label).unwrap_or_else(|e| panic!("no {label}: {e:?}"));
+    let messages: Vec<_> = ui.into_messages().collect();
+    for m in messages { let _ = a.update(m); }
+}
+fn struck(a: &App) -> Vec<&str> { a.chat.iter().filter(|c| c.deleted).map(|c| c.id.as_str()).collect() }
+
+#[test]
+fn chat_holds_still_while_pointing() {
+    let mut a = app(FULL);
+    let _ = a.update(Message::Point(true));
+    net(&mut a, Event::Said(chat("h", Platform::Twitch, "new", "hi")));
+    assert_eq!(a.chat.len(), 7);
+    assert!(screen(&a).find("1 new message waiting").is_ok());
+    let _ = a.update(Message::Point(false));
+    assert_eq!(a.chat.last().unwrap().id, "h");
+}
+
+#[test]
+fn the_small_window_holds_still_while_its_buttons_are_open_but_the_full_one_keeps_going() {
+    for (size, rows) in [(SMALL, 7), (FULL, 8)] {
+        let mut a = app(size);
+        select(&mut a, Platform::Twitch, "a");
+        net(&mut a, Event::Said(chat("h", Platform::Twitch, "new", "hi")));
+        assert_eq!(a.chat.len(), rows);
+    }
+}
+
+#[test]
+fn delete_hits_only_that_message_and_comes_back_if_refused() {
+    for size in [SMALL, FULL] {
+        let mut a = app(size);
+        select(&mut a, Platform::Twitch, "a");
+        click(&mut a, "Delete");
+        assert_eq!(struck(&a), ["a"]);
+        let message = a.chat[0].clone();
+        let result = Err(Failure::new("Twitch refused this (403): no."));
+        let _ = a.update(Message::Acted { room: room(Platform::Twitch), action: Action::Delete { message }, struck: vec![(Platform::Twitch, "a".into())], result });
+        assert_eq!(struck(&a), [""; 0]);
+        assert_eq!(a.failed, ["The message from pixelmoth was NOT deleted. Twitch refused this (403): no."]);
+    }
+}
+
+#[test]
+fn a_timeout_hits_everything_from_that_person_and_nobody_else() {
+    let mut a = app(SMALL);
+    select(&mut a, Platform::Twitch, "a");
+    click(&mut a, "10 min");
+    assert_eq!(struck(&a), ["a", "e"]);
+    // The same user ID on the other platform is a different person.
+    let mut a = app(FULL);
+    net(&mut a, Event::Said(chat("z", Platform::YouTube, "pixelmoth", "not the same one")));
+    select(&mut a, Platform::Twitch, "a");
+    click(&mut a, "24 h");
+    assert_eq!(struck(&a), ["a", "e"]);
+    assert_eq!(a.said.0, "Timed out pixelmoth for 24 hours");
+}
+
+#[test]
+fn a_short_press_never_bans() {
+    for size in [SMALL, FULL] {
+        let mut a = app(size);
+        select(&mut a, Platform::Twitch, "c");
+        click(&mut a, "Hold to ban");
+        let _ = a.update(Message::Frame);
+        let _ = a.update(Message::HoldStart);
+        let _ = a.update(Message::Frame);
+        assert_eq!(struck(&a), [""; 0]);
+    }
+}
+
+#[test]
+fn a_full_hold_bans_once_and_another_person_cancels_it() {
+    let mut a = app(FULL);
+    select(&mut a, Platform::Twitch, "c");
+    a.hold = Instant::now().checked_sub(HOLD);
+    select(&mut a, Platform::Twitch, "a");
+    let _ = a.update(Message::Frame);
+    assert_eq!(struck(&a), [""; 0]);
+    select(&mut a, Platform::Twitch, "c");
+    a.hold = Instant::now().checked_sub(HOLD);
+    let _ = a.update(Message::Frame);
+    assert_eq!((struck(&a), a.hold), (vec!["c"], None));
+}
+
+#[test]
+fn a_finished_ban_is_logged_and_can_be_lifted() {
+    let mut a = app(FULL);
+    select(&mut a, Platform::YouTube, "b");
+    let _ = a.update(Message::Tab(Tab::Actions));
+    let (user_id, user_name) = ("id-Marcy Dunn".to_owned(), "Marcy Dunn".to_owned());
+    let ban = Action::Ban { user_id: user_id.clone(), user_name: user_name.clone() };
+    let done = |action: Action, result| Message::Acted { room: room(Platform::YouTube), action, struck: vec![], result };
+    let _ = a.update(done(ban.clone(), Err(Failure::new("no"))));
+    assert!(a.person.restriction.is_none(), "a refused ban must not look like a ban");
+    let _ = a.update(done(ban, Ok(Some("ban1".into()))));
+    assert!(screen(&a).find("Lift it").is_ok());
+    let _ = a.update(done(Action::Timeout { user_id, user_name, seconds: 600 }, Ok(Some("t1".into()))));
+    assert!(screen(&a).find("Lift it").is_err(), "YouTube cannot end a timeout early");
+}
+
+#[test]
+fn deletions_made_elsewhere_show_up() {
+    let mut a = app(FULL);
+    net(&mut a, Event::Deleted { platform: Platform::YouTube, id: "b".into() });
+    net(&mut a, Event::UserCleared { platform: Platform::Twitch, user_id: "id-pixelmoth".into() });
+    assert_eq!(struck(&a), ["a", "b", "e"]);
+    net(&mut a, Event::Said(chat("b", Platform::YouTube, "Marcy Dunn", "seen again")));
+    assert_eq!(a.chat.len(), 7);
+}
+
+#[test]
+fn sending_checks_length_and_keeps_the_text_when_it_fails() {
+    let mut a = app(FULL);
+    let _ = a.update(Message::Draft("x".repeat(201)));
+    let _ = a.update(Message::Send);
+    assert_eq!(a.said, ("Too long for YouTube: 201 of 200 characters.".into(), true));
+    let _ = a.update(Message::Draft("hello".into()));
+    let _ = a.update(Message::Send);
+    assert_eq!((a.draft.as_str(), a.units), ("", 20));
+    let _ = a.update(Message::Sent { platform: Platform::Twitch, text: "hello".into(), result: Err(Failure::new("Twitch dropped the message: spicy")) });
+    // Trying again must not send it twice to YouTube, and the good news must not hide the bad.
+    let _ = a.update(Message::Sent { platform: Platform::YouTube, text: "hello".into(), result: Ok(()) });
+    assert_eq!((a.draft.as_str(), a.link(Platform::Twitch).target, a.link(Platform::YouTube).target), ("hello", true, false));
+    assert!(screen(&a).find("Your message was NOT sent to Twitch. Twitch dropped the message: spicy").is_ok());
+    click(&mut a, "Dismiss");
+    assert!(a.failed.is_empty());
+}
+
+#[test]
+fn changing_channel_leaves_nothing_of_the_old_one_to_act_on() {
+    let mut a = app(FULL);
+    select(&mut a, Platform::Twitch, "a");
+    a.hold = Instant::now().checked_sub(HOLD);
+    let old = a.link(Platform::Twitch).run;
+    let _ = a.update(Message::Edit(Field::TwitchChannel, "someone_else".into()));
+    let _ = a.update(Message::Connect(Platform::Twitch));
+    let _ = a.update(Message::Net((Platform::Twitch, old), Event::Said(chat("late", Platform::Twitch, "pixelmoth", "from the old channel"))));
+    let _ = a.update(Message::Frame);
+    assert!(a.selected.is_none() && a.chat.iter().all(|c| c.platform == Platform::YouTube) && a.chat.len() == 3);
+    // Going back brings its history back.
+    let _ = a.update(Message::Edit(Field::TwitchChannel, room(Platform::Twitch).channel));
+    let _ = a.update(Message::Connect(Platform::Twitch));
+    assert_eq!((a.chat.len(), struck(&a).len()), (7, 0));
+}
+
+#[test]
+fn a_failed_action_keeps_what_someone_else_deleted() {
+    let mut a = app(FULL);
+    select(&mut a, Platform::Twitch, "a");
+    click(&mut a, "10 min");
+    net(&mut a, Event::Deleted { platform: Platform::Twitch, id: "a".into() });
+    let action = Action::Timeout { user_id: "id-pixelmoth".into(), user_name: "pixelmoth".into(), seconds: 600 };
+    let keys = ["a", "e"].map(|id| (Platform::Twitch, id.to_owned())).to_vec();
+    let lost = Failure { unsure: true, ..Failure::new("Lost contact with Twitch.") };
+    let _ = a.update(Message::Acted { room: room(Platform::Twitch), action, struck: keys, result: Err(lost) });
+    assert_eq!(struck(&a), ["a"]);
+    assert_eq!(a.failed, ["pixelmoth may not be timed out. Lost contact with Twitch. Check before trying again."]);
+}
+
+#[test]
+fn notes_are_kept_per_person() {
+    let mut a = app(FULL);
+    select(&mut a, Platform::Twitch, "a");
+    click(&mut a, "Notes");
+    let _ = a.update(Message::NoteDraft(" watch this one ".into()));
+    click(&mut a, "Save");
+    assert!(screen(&a).find("watch this one").is_ok());
+    select(&mut a, Platform::Twitch, "c");
+    assert!(screen(&a).find("watch this one").is_err());
+}
+
+#[test]
+fn hiding_and_finding_narrow_the_chat() {
+    let mut a = app(FULL);
+    click(&mut a, "Twitch");
+    // The name is also a send button further down; the first one is the header's.
+    assert_eq!(a.rows().count(), 3);
+    let _ = a.update(Message::ToggleShow(Platform::Twitch));
+    let _ = a.update(Message::Find("PIXEL".into()));
+    assert_eq!(a.rows().count(), 2);
+}
+
+#[test]
+fn the_first_open_starts_on_connections() {
+    let mut a = App::new(Store::in_memory(), Arc::new(MemoryVault::default()), None);
+    assert_eq!(a.screen, Screen::Connections);
+    assert!(screen(&a).find("Sign in to Twitch").is_ok());
+    assert!(a.fields.twitch.is_empty() && a.fields.youtube.is_empty() && a.fields.google_id.is_empty() && a.fields.twitch_id.is_empty(), "nobody's details are built in");
+    // Without an ID nothing may be asked, and no page opens.
+    a.browse = |url| panic!("a test tried to open {url}");
+    click(&mut a, "Sign in to Twitch");
+    assert_eq!(a.link(Platform::Twitch).signing.as_deref(), Some("Enter the client ID of your Twitch app first."));
+    // Typed, but never pressed Connect. YouTube stays empty and must not nag.
+    let _ = a.update(Message::Edit(Field::TwitchChannel, "host".into()));
+    click(&mut a, "Open chat");
+    assert_eq!(a.screen, Screen::Chat);
+    assert!(screen(&a).find("Twitch: Enter the client ID of your Twitch app.").is_ok());
+    let _ = a.update(Message::Open(Screen::Connections));
+    let _ = a.update(Message::Edit(Field::TwitchId, " cid ".into()));
+    click(&mut a, "Done");
+    assert!(screen(&a).find("Twitch: Sign in to read Twitch chat.").is_ok());
+    assert_eq!((a.link(Platform::YouTube).state, a.link(Platform::YouTube).detail.as_str()), (State::Off, ""));
+}
+
+#[test]
+fn the_update_button_shows_only_when_there_is_something_to_get() {
+    for size in [SMALL, FULL] {
+        let mut a = app(size);
+        let label = if size == SMALL { "Update" } else { "Update to 99.0.0" };
+        let _ = a.update(Message::Newest(false, Err(Failure::new("offline"))));
+        assert!(screen(&a).find(label).is_err() && a.failed.is_empty(), "a check nobody asked for fails quietly");
+        let _ = a.update(Message::Newest(false, Ok(None)));
+        assert!(screen(&a).find(label).is_err());
+        let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
+        click(&mut a, label);
+        assert!(screen(&a).find("Updating.").is_ok());
+        let _ = a.update(Message::Updated(Err(Failure::new("The download failed."))));
+        assert_eq!(a.failed, ["Modarr was NOT updated. The download failed."]);
+    }
+}
+
+/// Draws the screens to target/look-*.png. Run with: cargo test look -- --ignored
+#[test]
+#[ignore = "writes images to look at"]
+fn look() {
+    // An image that is already there would be compared instead of replaced.
+    let save = |name: &str, a: &App| { let _ = std::fs::remove_file(format!("target/look-{name}-tiny-skia.png")); assert!(screen(a).snapshot(&Theme::Dark).unwrap().matches_image(format!("target/look-{name}.png")).unwrap()); };
+    let mut a = app(FULL);
+    select(&mut a, Platform::Twitch, "a");
+    a.hold = Instant::now().checked_sub(HOLD / 2);
+    save("full", &a);
+    let mut a = app(SMALL);
+    select(&mut a, Platform::Twitch, "c");
+    save("small", &a);
+    a.size = Size::new(1000.0, 780.0);
+    a.screen = Screen::Connections;
+    save("connections", &a);
+}
+
+/// Everything lives outside the .exe, so a restart into a new version is the same as any restart.
+#[test]
+fn a_restart_keeps_everything_that_was_entered() {
+    let path = std::env::temp_dir().join(format!("modarr-keep-{}.db", std::process::id()));
+    let vault = Arc::new(MemoryVault::default());
+    let open = || App::new(Store::open(&path).unwrap(), vault.clone(), None);
+    let mut a = open();
+    let typed = [(Field::TwitchChannel, "host"), (Field::TwitchId, "tid"), (Field::YouTubeChannel, "youtube.com/@host"), (Field::GoogleId, "gid"), (Field::GoogleSecret, "shh")];
+    for (field, text) in typed { let _ = a.update(Message::Edit(field, text.into())); }
+    // Closed without pressing anything: all but the secret is there.
+    drop(a);
+    let mut a = open();
+    let all = |a: &App| [&a.fields.twitch, &a.fields.twitch_id, &a.fields.youtube, &a.fields.google_id].map(Clone::clone);
+    assert_eq!((all(&a), a.has_google_secret()), (["host", "tid", "youtube.com/@host", "gid"].map(String::from), false));
+    // Updating from the Connections screen saves the secret too.
+    let _ = a.update(Message::Edit(Field::GoogleSecret, "shh".into()));
+    let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
+    let _ = a.update(Message::Update);
+    let _ = a.update(Message::Open(Screen::Chat));
+    vault.save("twitch", Some(&serde_json::to_string(&Tokens { access: "a".into(), refresh: "r".into(), account_id: "1".into(), account_name: "mod".into() }).unwrap())).unwrap();
+    net(&mut a, Event::Said(chat("a", Platform::Twitch, "pixelmoth", "hi")));
+    select(&mut a, Platform::Twitch, "a");
+    let _ = a.update(Message::NoteDraft("watch".into()));
+    let _ = a.update(Message::SaveNote);
+    drop(a);
+
+    let mut a = open();
+    assert_eq!((all(&a), a.has_google_secret(), a.screen), (["host", "tid", "youtube.com/@host", "gid"].map(String::from), true, Screen::Chat));
+    assert_eq!((a.link(Platform::Twitch).account.as_deref(), a.link(Platform::Twitch).state), (Some("mod"), State::Connecting));
+    select(&mut a, Platform::Twitch, "a");
+    assert_eq!(a.person.notes[0].text, "watch");
+    drop(a);
+    for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
+}
+
+/// Draws the pictures for the download page, with made-up people. Run with: ./check.sh test page_pictures -- --ignored
+#[test]
+#[ignore = "writes images for the download page"]
+fn page_pictures() {
+    use Platform::{Twitch as T, YouTube as Y};
+    let lines = [(T, "pixelmoth", "good evening everyone 👋"), (Y, "Marcy Dunn", "just got here, what did I miss?"), (T, "quietstorm_", "boss fight in like two minutes"), (Y, "Leo Fontaine", "audio sounds great today 🎧"),
+        (T, "cheap_viewz_4u", "cheap viewers and followers at viewz dot example"), (T, "tofu_knight", "that jump was so close 👏"), (Y, "さくら", "今日の配信も楽しい！"), (Y, "Priya N", "first time catching this live, hi from Pune"),
+        (T, "cheap_viewz_4u", "BUY VIEWERS NOW viewz dot example"), (T, "pixelmoth", "mods please 🙏"), (Y, "Marcy Dunn", "is this the hard mode run?"), (T, "gearbox_gail", "yes, no upgrades allowed"), (Y, "Leo Fontaine", "no upgrades at all??"),
+        (T, "quietstorm_", "here we go here we go"), (T, "tofu_knight", "phase two is where it gets rough"), (Y, "Priya N", "you've got this! 🔥"), (T, "cheap_viewz_4u", "last chance, 50% off at viewz dot example"), (Y, "さくら", "がんばれ！！"), (T, "gearbox_gail", "saving that clip for later")];
+    let evening = now() / 86_400_000 * 86_400_000 + (20 * 60 + 41) * 60_000;
+    for (size, name, drop) in [(Size::new(1180.0, 640.0), "full", 0), (Size::new(400.0, 640.0), "small", 6)] {
+        let mut a = app(size);
+        a.chat.clear();
+        for (i, (p, user, text)) in lines.iter().enumerate().skip(drop) {
+            net(&mut a, Event::Said(Chat { ts: evening + i as i64 * 11_000, ..chat(&format!("p{i}"), *p, user, text) }));
+        }
+        net(&mut a, Event::Deleted { platform: T, id: "p8".into() });
+        select(&mut a, T, "p16");
+        let _ = std::fs::remove_file(format!("images/{name}-tiny-skia.png"));
+        assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("images/{name}.png")).unwrap());
+        std::fs::rename(format!("images/{name}-tiny-skia.png"), format!("images/{name}.png")).unwrap();
+    }
+}

@@ -1,0 +1,82 @@
+//! What the platforms and the screens have in common.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Platform { Twitch, YouTube }
+
+impl Platform {
+    pub const ALL: [Self; 2] = [Self::Twitch, Self::YouTube];
+    pub fn name(self) -> &'static str { match self { Self::Twitch => "Twitch", Self::YouTube => "YouTube" } }
+    /// The name used in the database. The server version used the same ones.
+    pub fn key(self) -> &'static str { match self { Self::Twitch => "twitch", Self::YouTube => "youtube" } }
+    pub fn from_key(key: &str) -> Option<Self> { Self::ALL.into_iter().find(|p| p.key() == key) }
+    pub fn max_length(self) -> usize { match self { Self::Twitch => 500, Self::YouTube => 200 } }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chat {
+    pub platform: Platform,
+    pub id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub roles: Vec<String>,
+    pub text: String,
+    /// Milliseconds since 1970.
+    pub ts: i64,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State { Off, Connecting, Waiting, Live, Ended, Problem }
+
+/// What a platform reports while it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Said(Chat),
+    Deleted { platform: Platform, id: String },
+    UserCleared { platform: Platform, user_id: String },
+    ChatCleared(Platform),
+    Status { platform: Platform, state: State, detail: String },
+    /// YouTube units used outside a mod action.
+    Spent(u32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Delete { message: Chat },
+    Timeout { user_id: String, user_name: String, seconds: u32 },
+    Ban { user_id: String, user_name: String },
+    /// `external_id` is YouTube's own ID for the ban, which it needs to lift it.
+    Lift { user_id: String, user_name: String, external_id: Option<String> },
+}
+
+impl Action {
+    pub fn key(&self) -> &'static str {
+        match self { Self::Delete { .. } => "delete", Self::Timeout { .. } => "timeout", Self::Ban { .. } => "ban", Self::Lift { .. } => "unban" }
+    }
+    pub fn user(&self) -> (&str, &str) {
+        match self {
+            Self::Delete { message } => (&message.user_id, &message.user_name),
+            Self::Timeout { user_id, user_name, .. } | Self::Ban { user_id, user_name } | Self::Lift { user_id, user_name, .. } => (user_id, user_name),
+        }
+    }
+    /// What it costs on YouTube, out of 10,000 units a day.
+    pub fn units(&self) -> u32 { if matches!(self, Self::Delete { .. }) { 20 } else { 200 } }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    pub status: Option<u16>,
+    pub message: String,
+    /// True when the answer got lost: it may have worked after all.
+    pub unsure: bool,
+}
+
+impl Failure {
+    pub fn new(message: impl Into<String>) -> Self { Self { status: None, message: message.into(), unsure: false } }
+    /// Asking again would get the same answer.
+    pub fn is_final(&self) -> bool { self.status.is_some_and(|s| (400..500).contains(&s) && s != 429) }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.message) }
+}
+pub type Outcome<T> = Result<T, Failure>;

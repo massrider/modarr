@@ -10,13 +10,13 @@
 [![Downloads](https://img.shields.io/github/downloads/massrider/modarr/Modarr.exe?label=downloads&color=66b5ff)](https://github.com/massrider/modarr/releases)
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-66b5ff)](#download)
 
-[Download](#download) • [Features](#features) • [Setup](#setup) • [FAQ](#faq) • [Report a bug](https://github.com/massrider/modarr/issues)
+[Download](#download) • [Features](#features) • [Setup](#setup) • [FAQ](#faq) • [Source](#source) • [Report a bug](https://github.com/massrider/modarr/issues)
 
 <img src="images/full.png" alt="Modarr's main window: Twitch and YouTube chat in one list, with one person's messages and the mod tools beside it" width="95%">
 
 </div>
 
-Modarr is a free desktop app for Windows that puts Twitch and YouTube chat in one list, with delete, timeout and ban one click away. It works with any channel you moderate.
+Modarr is a free desktop app for Windows that puts Twitch and YouTube chat in one list, with delete, timeout and ban one click away. It works with any channel you moderate, and all of its code is here to read.
 
 > [!NOTE]
 > Modarr is new. Try a timeout on a test account before you rely on it during a stream, and please [report anything odd](https://github.com/massrider/modarr/issues).
@@ -68,6 +68,21 @@ Open **Connections** and enter the channel you moderate. What else you need depe
 ## FAQ
 
 <details>
+<summary><b>How do I know it isn't doing anything shady?</b></summary>
+<br>
+
+Read the code. These are the only places Modarr connects to:
+
+| Where | Why | File |
+|---|---|---|
+| Twitch | Sign-in, chat, mod actions | [`twitch.rs`](src/twitch.rs), [`signin.rs`](src/signin.rs) |
+| YouTube and Google | Sign-in, chat, mod actions | [`youtube.rs`](src/youtube.rs), [`signin.rs`](src/signin.rs) |
+| GitHub | Looking for and downloading updates | [`update.rs`](src/update.rs) |
+
+There is no tracking, no ads and no Modarr server. Your passwords are typed in your browser, never in Modarr. If you would rather not trust the download, [build it yourself](#source).
+</details>
+
+<details>
 <summary><b>Why do I need my own client IDs?</b></summary>
 <br>
 
@@ -108,6 +123,21 @@ On your PC. Sign-ins are in Windows Credential Manager. Settings, notes and 90 d
 
 No. An update only replaces `Modarr.exe`.
 </details>
+
+## Source
+
+Modarr is free to use, and you are welcome to read the code and build it yourself. You need Docker on Linux:
+
+```sh
+git clone https://github.com/massrider/modarr
+cd modarr
+./check.sh test      # run the tests
+./check.sh windows   # build target/win/x86_64-pc-windows-gnu/release/modarr-desktop.exe
+```
+
+The first run also builds the image with the compilers, so it takes a while. The tests use stand-ins for Twitch, YouTube and Google and never touch a real channel.
+
+Found a problem? [Open an issue](https://github.com/massrider/modarr/issues).
 
 ## Credits
 

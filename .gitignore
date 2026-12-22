@@ -1,0 +1,6 @@
+target/
+*.exe
+# Private notes and test settings
+PLAN.md
+.private-words
+.test-channel

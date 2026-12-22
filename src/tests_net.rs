@@ -1,0 +1,464 @@
+//! Tests for everything that talks to YouTube and Twitch, against a fake server on this machine.
+use crate::auth::{Auth, MemoryVault, Tokens, Vault};
+use crate::model::{Action, Chat, Event, Platform, State};
+use crate::signin;
+use crate::twitch::Twitch;
+use crate::update;
+use crate::youtube::{Source, YouTube, api_id, source};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use iced::futures::{SinkExt, StreamExt, channel::mpsc};
+use serde_json::{Value, json};
+use std::{sync::{Arc, Mutex}, time::Duration};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, time::timeout};
+use tokio_tungstenite::{accept_async, tungstenite::Message as Frame};
+
+#[derive(Debug, Clone)]
+struct Asked { method: String, path: String, query: Vec<(String, String)>, headers: String, body: String }
+impl Asked {
+    fn get(&self, key: &str) -> Option<&str> { self.query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()) }
+    fn json(&self) -> Value { serde_json::from_str(&self.body).unwrap() }
+    fn is(&self, what: &str) -> bool { format!("{} {}", self.method, self.path) == what }
+}
+struct Fake { url: String, asked: Arc<Mutex<Vec<Asked>>> }
+impl Fake {
+    async fn start(answer: impl Fn(&Asked) -> (u16, String) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, answer) = (Arc::new(Mutex::new(Vec::new())), Arc::new(answer));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await { tokio::spawn(serve(stream, answer.clone(), log.clone())); }
+        });
+        Self { url, asked }
+    }
+    fn all(&self, what: &str) -> Vec<Asked> { self.asked.lock().unwrap().iter().filter(|a| a.is(what)).cloned().collect() }
+}
+async fn serve(mut stream: TcpStream, answer: Arc<impl Fn(&Asked) -> (u16, String)>, log: Arc<Mutex<Vec<Asked>>>) {
+    let mut seen = Vec::new();
+    let mut part = [0; 4096];
+    let split = loop {
+        let n = stream.read(&mut part).await.unwrap_or(0);
+        if n == 0 { return; }
+        seen.extend_from_slice(&part[..n]);
+        if let Some(i) = seen.windows(4).position(|w| w == b"\r\n\r\n") { break i; }
+    };
+    let head = String::from_utf8_lossy(&seen[..split]).into_owned();
+    let length = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").and_then(|n| n.parse::<usize>().ok())).unwrap_or(0);
+    while seen.len() < split + 4 + length { let n = stream.read(&mut part).await.unwrap_or(0); if n == 0 { return; } seen.extend_from_slice(&part[..n]); }
+    let mut first = head.lines().next().unwrap().split(' ');
+    let (method, target) = (first.next().unwrap().to_owned(), first.next().unwrap());
+    let url = reqwest::Url::parse("http://x").unwrap().join(target).unwrap();
+    let asked = Asked { method, path: url.path().into(), query: url.query_pairs().into_owned().collect(), headers: head.clone(), body: String::from_utf8_lossy(&seen[split + 4..]).into_owned() };
+    let (status, body) = answer(&asked);
+    log.lock().unwrap().push(asked);
+    let _ = stream.write_all(format!("HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+}
+
+fn signed_in(platform: Platform, token_url: &str) -> Arc<Auth> {
+    let vault = Arc::new(MemoryVault::default());
+    let tokens = Tokens { access: "old".into(), refresh: "r1".into(), account_id: "99".into(), account_name: "mod".into() };
+    vault.save(platform.key(), Some(&serde_json::to_string(&tokens).unwrap())).unwrap();
+    Arc::new(Auth::new(platform, token_url, "cid", None, vault))
+}
+async fn next(events: &mut mpsc::Receiver<Event>) -> Event { timeout(Duration::from_secs(8), events.next()).await.expect("an event in time").expect("still running") }
+fn person() -> (String, String) { ("UC1".into(), "Ann".into()) }
+
+// ---- YouTube ----
+
+/// The same message as the page and as the API name it.
+fn ids() -> (String, String) {
+    let make = |first: u8| { let mut b = vec![first]; b.extend_from_slice(b"\x1c\x0a\x1aCPabcdefghijklmnopqrstuvwx"); URL_SAFE_NO_PAD.encode(b) };
+    (make(0x0a), format!("LCC.{}", make(0x12)))
+}
+fn said(id: &str) -> Value {
+    json!({ "addChatItemAction": { "item": { "liveChatTextMessageRenderer": {
+        "id": id, "timestampUsec": "1798000000500999", "authorExternalChannelId": "UC1", "authorName": { "simpleText": "@ann" },
+        "authorBadges": [{ "liveChatAuthorBadgeRenderer": { "icon": { "iconType": "MODERATOR" } } }, { "liveChatAuthorBadgeRenderer": { "customThumbnail": {} } }],
+        "message": { "runs": [{ "text": "hello " }, { "emoji": { "emojiId": "🔥" } }, { "emoji": { "emojiId": "UC/x", "isCustomEmoji": true, "shortcuts": [":wave:"] } }, { "text": " " }] } } } } })
+}
+fn chat_page(views: &[&str]) -> String {
+    let items: Vec<_> = views.iter().map(|v| json!({ "continuation": { "reloadContinuationData": { "continuation": v } } })).collect();
+    let data = json!({ "contents": { "liveChatRenderer": { "header": { "liveChatHeaderRenderer": { "viewSelector": { "sortFilterSubMenuRenderer": { "subMenuItems": items } } } } } } });
+    format!(r#"<script>ytcfg.set({{"INNERTUBE_CLIENT_VERSION":"2.1"}});</script><script>window["ytInitialData"] = {data};</script>"#)
+}
+fn look(actions: Vec<Value>, more: bool) -> String {
+    let next = if more { json!([{ "invalidationContinuationData": { "continuation": "more", "timeoutMs": 10000 } }]) } else { json!([]) };
+    json!({ "continuationContents": { "liveChatContinuation": { "actions": actions, "continuations": next } } }).to_string()
+}
+const LOOK: &str = "POST /youtubei/v1/live_chat/get_live_chat";
+
+/// A YouTube whose chat gives these looks in turn, then nothing new.
+async fn youtube(looks: Vec<(u16, String)>, page: String, live: &'static str) -> (Fake, Arc<YouTube>) {
+    let looks = Mutex::new(looks.into_iter());
+    let fake = Fake::start(move |a| match format!("{} {}", a.method, a.path).as_str() {
+        "GET /@host/live" => (200, format!(r#"<link rel="canonical" href="https://www.youtube.com/watch?v=abcdefghijk">{live}"#)),
+        "GET /live_chat" => (200, page.clone()),
+        LOOK => looks.lock().unwrap().next().unwrap_or((200, look(vec![], true))),
+        "GET /api/videos" => (200, json!({ "items": [{ "snippet": { "title": "Stream" }, "liveStreamingDetails": { "activeLiveChatId": "chat1" } }] }).to_string()),
+        "POST /api/liveChat/bans" => (200, json!({ "id": "ban1" }).to_string()),
+        _ if a.path.starts_with("/api/liveChat/") => (204, String::new()),
+        other => panic!("unexpected request: {other}"),
+    }).await;
+    let mut yt = YouTube::new(Source::Channel("@host".into()), signed_in(Platform::YouTube, ""));
+    (yt.site, yt.api) = (fake.url.clone(), format!("{}/api", fake.url));
+    (fake, Arc::new(yt))
+}
+
+#[tokio::test]
+async fn youtube_reads_every_message_and_spends_units_only_on_actions() {
+    let (page_id, id) = ids();
+    let (fake, yt) = youtube(vec![(200, look(vec![said(&page_id)], true))], chat_page(&["top", "all"]), r#""isLiveNow":true"#).await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(yt.clone().watch(tx));
+    assert_eq!(next(&mut events).await, Event::Spent(1));
+    let message = Chat { platform: Platform::YouTube, id: id.clone(), user_id: "UC1".into(), user_name: "@ann".into(), roles: vec!["mod".into(), "member".into()],
+        text: "hello 🔥:wave:".into(), ts: 1_798_000_000_500, deleted: false };
+    assert_eq!(next(&mut events).await, Event::Said(message.clone()));
+    assert_eq!(next(&mut events).await, Event::Status { platform: Platform::YouTube, state: State::Live, detail: "Stream".into() });
+    // "Top chat" hides messages, so the full view must be the one that is read, and without the sign-in.
+    let first = &fake.all(LOOK)[0];
+    assert_eq!(first.json()["continuation"], "all");
+    assert!(!first.headers.to_lowercase().contains("authorization"));
+    tokio::time::sleep(Duration::from_millis(3300)).await;
+    assert_eq!(fake.all(LOOK)[1].json()["continuation"], "more");
+    assert_eq!(fake.asked.lock().unwrap().iter().filter(|a| a.path.starts_with("/api")).count(), 1);
+
+    let (user_id, user_name) = person();
+    yt.act(&Action::Delete { message }).await.unwrap();
+    assert_eq!(fake.all("DELETE /api/liveChat/messages")[0].get("id"), Some(&*id));
+    yt.act(&Action::Timeout { user_id: user_id.clone(), user_name: user_name.clone(), seconds: 600 }).await.unwrap();
+    let ban = yt.act(&Action::Ban { user_id: user_id.clone(), user_name: user_name.clone() }).await.unwrap();
+    assert_eq!(ban.as_deref(), Some("ban1"));
+    let sent = fake.all("POST /api/liveChat/bans");
+    assert_eq!(sent[0].json()["snippet"], json!({ "liveChatId": "chat1", "type": "temporary", "banDurationSeconds": 600, "bannedUserDetails": { "channelId": "UC1" } }));
+    assert_eq!(sent[1].json()["snippet"], json!({ "liveChatId": "chat1", "type": "permanent", "bannedUserDetails": { "channelId": "UC1" } }));
+    yt.act(&Action::Lift { user_id: user_id.clone(), user_name: user_name.clone(), external_id: ban }).await.unwrap();
+    assert_eq!(fake.all("DELETE /api/liveChat/bans")[0].get("id"), Some("ban1"));
+    assert!(yt.act(&Action::Lift { user_id, user_name, external_id: None }).await.is_err());
+    job.abort();
+}
+
+#[tokio::test]
+async fn youtube_shows_deletions_made_elsewhere() {
+    let (page_id, id) = ids();
+    let gone = vec![json!({ "removeChatItemAction": { "targetItemId": page_id } }), json!({ "removeChatItemByAuthorAction": { "externalChannelId": "UC1" } })];
+    let (_fake, yt) = youtube(vec![(200, look(gone, true))], chat_page(&["top", "all"]), r#""isLiveNow":true"#).await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(yt.watch(tx));
+    next(&mut events).await;
+    assert_eq!(next(&mut events).await, Event::Deleted { platform: Platform::YouTube, id });
+    assert_eq!(next(&mut events).await, Event::UserCleared { platform: Platform::YouTube, user_id: "UC1".into() });
+    job.abort();
+}
+
+#[tokio::test]
+async fn youtube_a_reading_problem_retries_and_never_blocks_a_ban() {
+    let (fake, yt) = youtube(vec![(200, look(vec![], true)), (500, String::new())], chat_page(&["top", "all"]), r#""isLiveNow":true"#).await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(yt.clone().watch(tx));
+    next(&mut events).await;
+    assert!(matches!(next(&mut events).await, Event::Status { state: State::Live, .. }));
+    assert!(matches!(next(&mut events).await, Event::Status { state: State::Connecting, .. }));
+    let (user_id, user_name) = person();
+    yt.act(&Action::Ban { user_id, user_name }).await.unwrap();
+    assert!(matches!(next(&mut events).await, Event::Status { state: State::Live, .. }));
+    assert_eq!(fake.all("GET /live_chat").len(), 2);
+    job.abort();
+}
+
+#[tokio::test]
+async fn youtube_says_so_when_the_page_changes() {
+    for page in [chat_page(&["top"]), "<html>something new</html>".into()] {
+        let (_fake, yt) = youtube(vec![], page, r#""isLiveNow":true"#).await;
+        let (tx, mut events) = mpsc::channel(20);
+        let job = tokio::spawn(yt.watch(tx));
+        let Event::Status { state: State::Connecting, detail, .. } = next(&mut events).await else { panic!("expected a problem") };
+        assert!(detail.contains("cannot read all of it"), "{detail}");
+        job.abort();
+    }
+}
+
+#[tokio::test]
+async fn youtube_waits_while_the_channel_is_offline() {
+    let (_fake, yt) = youtube(vec![], chat_page(&["top", "all"]), "").await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(yt.clone().watch(tx));
+    assert!(matches!(next(&mut events).await, Event::Status { state: State::Waiting, .. }));
+    let (user_id, user_name) = person();
+    assert_eq!(yt.act(&Action::Ban { user_id, user_name }).await.unwrap_err().message, "YouTube is not live.");
+    job.abort();
+}
+
+#[test]
+fn youtube_understands_links() {
+    let video = Some(Source::Video("abcdefghijk".into()));
+    for link in ["abcdefghijk", "https://youtu.be/abcdefghijk?t=1", "youtube.com/live/abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "https://studio.youtube.com/video/abcdefghijk/livestreaming"] {
+        assert_eq!(source(link), video, "{link}");
+    }
+    for link in ["@host", "youtube.com/@host", " https://www.youtube.com/@host/live "] { assert_eq!(source(link), Some(Source::Channel("@host".into())), "{link}"); }
+    let id = format!("UC{}", "a".repeat(22));
+    assert_eq!(source(&format!("https://m.youtube.com/channel/{id}")), Some(Source::Channel(format!("channel/{id}"))));
+    for link in ["", "host", "@", "https://evil.example/@host", "https://evil.example/watch?v=abcdefghijk", "@host/../x"] { assert_eq!(source(link), None, "{link}"); }
+    let (page, api) = ids();
+    assert_eq!((api_id(&page), api_id(&format!("{page}%3D")), api_id("odd")), (api.clone(), api, "odd".into()));
+}
+
+// ---- Twitch ----
+
+async fn twitch(status: u16) -> (Fake, TcpListener, Arc<Twitch>) {
+    let fake = Fake::start(move |a| match format!("{} {}", a.method, a.path).as_str() {
+        "GET /users" => (200, json!({ "data": [{ "id": "1", "display_name": "Host" }] }).to_string()),
+        "POST /moderation/bans" => (status, json!({ "message": "not a moderator" }).to_string()),
+        "POST /chat/messages" => (200, json!({ "data": [{ "is_sent": false, "drop_reason": { "message": "too spicy" } }] }).to_string()),
+        _ => (204, String::new()),
+    }).await;
+    let sockets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut tw = Twitch::new("https://twitch.tv/Host", signed_in(Platform::Twitch, ""));
+    (tw.helix, tw.validate, tw.socket) = (fake.url.clone(), format!("{}/validate", fake.url), format!("ws://{}", sockets.local_addr().unwrap()));
+    (fake, sockets, Arc::new(tw))
+}
+type Server = tokio_tungstenite::WebSocketStream<TcpStream>;
+async fn welcome(sockets: &TcpListener, id: &str) -> Server {
+    let (stream, _) = timeout(Duration::from_secs(5), sockets.accept()).await.expect("a connection").unwrap();
+    let mut socket = accept_async(stream).await.unwrap();
+    tell(&mut socket, "session_welcome", json!({ "session": { "id": id, "keepalive_timeout_seconds": 30 } }), "").await;
+    socket
+}
+async fn tell(socket: &mut Server, kind: &str, payload: Value, about: &str) {
+    let text = json!({ "metadata": { "message_type": kind, "subscription_type": about, "message_timestamp": "2026-12-22T10:00:00.123456789Z" }, "payload": payload }).to_string();
+    socket.send(Frame::Text(text.into())).await.unwrap();
+}
+async fn chat(socket: &mut Server, id: &str) {
+    tell(socket, "notification", json!({ "event": { "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "message": { "text": "hi" },
+        "badges": [{ "set_id": "moderator" }, { "set_id": "lead_moderator" }] } }), "channel.chat.message").await;
+}
+fn id_of(event: Event) -> String { match event { Event::Said(c) => c.id, other => panic!("expected a message, got {other:?}") } }
+
+#[tokio::test]
+async fn twitch_reads_chat_and_sends_correct_requests() {
+    let (fake, sockets, tw) = twitch(200).await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(tw.clone().watch(tx));
+    let mut socket = welcome(&sockets, "s1").await;
+    assert_eq!(next(&mut events).await, Event::Status { platform: Platform::Twitch, state: State::Live, detail: "#host".into() });
+    let subscriptions = fake.all("POST /eventsub/subscriptions");
+    assert_eq!(subscriptions.len(), 4);
+    assert_eq!(subscriptions[0].json()["condition"], json!({ "broadcaster_user_id": "1", "user_id": "99" }));
+    chat(&mut socket, "m1").await;
+    let Event::Said(message) = next(&mut events).await else { panic!() };
+    assert_eq!((&*message.id, message.roles.clone(), message.ts), ("m1", vec!["mod".to_owned()], 1_797_933_600_123));
+
+    tw.act(&Action::Delete { message }).await.unwrap();
+    let delete = &fake.all("DELETE /moderation/chat")[0];
+    assert_eq!((delete.get("broadcaster_id"), delete.get("moderator_id"), delete.get("message_id")), (Some("1"), Some("99"), Some("m1")));
+    let (user_id, user_name) = ("5".to_owned(), "Viewer".to_owned());
+    tw.act(&Action::Timeout { user_id: user_id.clone(), user_name: user_name.clone(), seconds: 600 }).await.unwrap();
+    tw.act(&Action::Ban { user_id: user_id.clone(), user_name: user_name.clone() }).await.unwrap();
+    let bans = fake.all("POST /moderation/bans");
+    assert_eq!((bans[0].json(), bans[1].json()), (json!({ "data": { "user_id": "5", "duration": 600 } }), json!({ "data": { "user_id": "5" } })));
+    tw.act(&Action::Lift { user_id, user_name, external_id: None }).await.unwrap();
+    assert_eq!(fake.all("DELETE /moderation/bans")[0].get("user_id"), Some("5"));
+    assert!(tw.send("hey").await.unwrap_err().message.contains("too spicy"));
+    job.abort();
+}
+
+#[tokio::test]
+async fn twitch_moves_to_a_new_connection_without_losing_or_subscribing_twice() {
+    let (fake, sockets, tw) = twitch(200).await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(tw.clone().watch(tx));
+    let mut old = welcome(&sockets, "s1").await;
+    next(&mut events).await;
+    tell(&mut old, "session_reconnect", json!({ "session": { "reconnect_url": tw.socket } }), "").await;
+    chat(&mut old, "late").await;
+    let mut new = welcome(&sockets, "s1").await;
+    chat(&mut new, "after").await;
+    assert_eq!((id_of(next(&mut events).await), id_of(next(&mut events).await)), ("late".into(), "after".into()));
+    assert_eq!(fake.all("POST /eventsub/subscriptions").len(), 4);
+    job.abort();
+}
+
+#[tokio::test]
+async fn twitch_a_dropped_connection_comes_back() {
+    let (fake, sockets, tw) = twitch(200).await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(tw.watch(tx));
+    drop(welcome(&sockets, "s1").await);
+    let mut states = Vec::new();
+    while states.last() != Some(&State::Connecting) { if let Event::Status { state, .. } = next(&mut events).await { states.push(state); } }
+    let _socket = welcome(&sockets, "s2").await;
+    assert!(matches!(next(&mut events).await, Event::Status { state: State::Live, .. }));
+    assert_eq!(fake.all("POST /eventsub/subscriptions").last().unwrap().json()["transport"]["session_id"], "s2");
+    job.abort();
+}
+
+#[tokio::test]
+async fn a_refused_ban_is_reported_with_the_reason() {
+    let (_fake, _sockets, tw) = twitch(403).await;
+    let (user_id, user_name) = person();
+    let failure = tw.act(&Action::Ban { user_id, user_name }).await.unwrap_err();
+    assert_eq!((failure.status, failure.message.as_str()), (Some(403), "Twitch refused this (403): not a moderator"));
+}
+
+// ---- signing in ----
+
+#[tokio::test]
+async fn requests_that_expire_together_share_one_renewal() {
+    let fake = Fake::start(|a| match a.path.as_str() {
+        "/token" => (200, json!({ "access_token": "new", "refresh_token": "r2" }).to_string()),
+        _ if a.headers.contains("Bearer new") => (200, "{}".into()),
+        _ => (401, "{}".into()),
+    }).await;
+    let auth = signed_in(Platform::Twitch, &format!("{}/token", fake.url));
+    let url = format!("{}/users", fake.url);
+    let ask = || auth.call(reqwest::Method::GET, &url, &[], None);
+    let (a, b, c) = tokio::join!(ask(), ask(), ask());
+    assert!(a.is_ok() && b.is_ok() && c.is_ok());
+    assert_eq!(fake.all("POST /token").len(), 1);
+    let tokens = auth.tokens().await.unwrap();
+    assert_eq!((&*tokens.refresh, &*tokens.account_name), ("r2", "mod"));
+    assert!(!format!("{tokens:?}").contains("r2"), "a token must never be printed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_renewal_finishes_even_when_the_request_is_dropped() {
+    let fake = Fake::start(|a| if a.path == "/token" {
+        std::thread::sleep(Duration::from_millis(300));
+        (200, json!({ "access_token": "new", "refresh_token": "r2" }).to_string())
+    } else { (401, "{}".into()) }).await;
+    let auth = signed_in(Platform::Twitch, &format!("{}/token", fake.url));
+    assert!(timeout(Duration::from_millis(150), auth.call(reqwest::Method::GET, &fake.url, &[], None)).await.is_err());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(auth.tokens().await.unwrap().refresh, "r2");
+}
+
+#[tokio::test]
+async fn a_failed_new_sign_in_keeps_the_old_one() {
+    let fake = Fake::start(|a| match a.path.as_str() {
+        "/device" => (200, json!({ "verification_uri": "https://www.twitch.tv/activate", "user_code": "AB", "device_code": "d", "interval": 1, "expires_in": 60 }).to_string()),
+        "/token" => (200, json!({ "access_token": "a", "refresh_token": "r" }).to_string()),
+        _ => (500, "{}".into()),
+    }).await;
+    let auth = signed_in(Platform::Twitch, &format!("{}/token", fake.url));
+    let code = signin::twitch_code(&auth, &format!("{}/device", fake.url)).await.unwrap();
+    assert!(signin::twitch_wait(&auth, &code, &format!("{}/users", fake.url)).await.is_err());
+    assert_eq!(auth.tokens().await.unwrap().refresh, "r1");
+}
+
+#[tokio::test]
+async fn a_lost_answer_is_not_called_a_refusal() {
+    // Takes the request and hangs up without a word.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { while let Ok((mut s, _)) = listener.accept().await { let _ = s.read(&mut [0; 1024]).await; } });
+    let auth = signed_in(Platform::Twitch, "");
+    let failed = |e: Result<Value, crate::model::Failure>| e.unwrap_err().unsure;
+    assert!(failed(auth.call(reqwest::Method::POST, &url, &[], None).await));
+    assert!(!failed(auth.call(reqwest::Method::GET, &url, &[], None).await));
+    assert!(!failed(auth.call(reqwest::Method::POST, "http://127.0.0.1:1", &[], None).await), "never connected, so never sent");
+}
+
+#[tokio::test]
+async fn a_dead_sign_in_is_forgotten() {
+    let fake = Fake::start(|a| (if a.path == "/token" { 400 } else { 401 }, "{}".into())).await;
+    let auth = signed_in(Platform::YouTube, &format!("{}/token", fake.url));
+    let failure = auth.call(reqwest::Method::GET, &fake.url, &[], None).await.unwrap_err();
+    assert!(failure.message.contains("Sign in again"));
+    assert!(auth.tokens().await.is_none());
+}
+
+#[tokio::test]
+async fn google_sign_in_accepts_only_its_own_answer() {
+    let fake = Fake::start(|a| match a.path.as_str() {
+        "/token" => (200, json!({ "access_token": "a", "refresh_token": "r" }).to_string()),
+        _ => (200, json!({ "items": [{ "id": "UCme", "snippet": { "title": "Me" } }] }).to_string()),
+    }).await;
+    let auth = Arc::new(Auth::new(Platform::YouTube, &format!("{}/token", fake.url), "cid", Some("shh".into()), Arc::new(MemoryVault::default())));
+    let wait = signin::google_start(&auth, "https://accounts.google.com/o/oauth2/v2/auth").await.unwrap();
+    let url = reqwest::Url::parse(&wait.url).unwrap();
+    let part = |key: &str| url.query_pairs().find(|(k, _)| k == key).unwrap().1.into_owned();
+    let (back, state) = (part("redirect_uri"), part("state"));
+    assert!(back.starts_with("http://127.0.0.1:") && !wait.url.contains("shh"));
+    let (job_auth, channels) = (auth.clone(), format!("{}/channels", fake.url));
+    let job = tokio::spawn(async move { signin::google_wait(&job_auth, wait, &channels).await });
+    let http = reqwest::Client::new();
+    assert_eq!(http.get(format!("{back}/?state=wrong&code=evil")).send().await.unwrap().status(), 404);
+    assert_eq!(http.get(format!("{back}/?state={state}&code=good")).send().await.unwrap().status(), 200);
+    assert_eq!(job.await.unwrap().unwrap(), "Me");
+    let sent = &fake.all("POST /token")[0].body;
+    assert!(sent.contains("code=good") && sent.contains("code_verifier=") && sent.contains("client_secret=shh") && !sent.contains("evil"));
+    assert_eq!(auth.tokens().await.unwrap().account_id, "UCme");
+}
+
+#[tokio::test]
+async fn twitch_sign_in_waits_for_the_browser() {
+    let turns = Mutex::new(0);
+    let fake = Fake::start(move |a| match a.path.as_str() {
+        "/device" => (200, json!({ "verification_uri": "https://www.twitch.tv/activate?device-code=AB", "user_code": "AB", "device_code": "d", "interval": 1, "expires_in": 60 }).to_string()),
+        "/token" => { let mut n = turns.lock().unwrap(); *n += 1; if *n < 2 { (400, json!({ "message": "authorization_pending" }).to_string()) } else { (200, json!({ "access_token": "a", "refresh_token": "r" }).to_string()) } }
+        _ => (200, json!({ "data": [{ "id": "7", "display_name": "Me" }] }).to_string()),
+    }).await;
+    let auth = Auth::new(Platform::Twitch, &format!("{}/token", fake.url), "cid", None, Arc::new(MemoryVault::default()));
+    let code = signin::twitch_code(&auth, &format!("{}/device", fake.url)).await.unwrap();
+    assert_eq!(code.code, "AB");
+    assert_eq!(signin::twitch_wait(&auth, &code, &format!("{}/users", fake.url)).await.unwrap(), "Me");
+    assert_eq!(auth.tokens().await.unwrap().account_id, "7");
+}
+
+fn release(url: &str, version: &str, file: &str, sha256: &str) -> String {
+    json!({ "tag_name": format!("v{version}"), "assets": [{ "name": "LICENSES.txt" }, { "name": "Modarr.exe", "browser_download_url": format!("{url}/{file}"), "digest": format!("sha256:{sha256}") }] }).to_string()
+}
+
+#[tokio::test]
+async fn an_update_replaces_the_file_only_when_it_arrives_whole() {
+    let good = { use sha2::Digest; sha2::Sha256::digest(b"new app").iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let base = Arc::new(Mutex::new(String::new()));
+    let (b, sum) = (base.clone(), good.clone());
+    let fake = Fake::start(move |a| { let url = b.lock().unwrap().clone(); match a.path.as_str() {
+        "/newer" => (200, release(&url, "99.0.0", "good", &sum)),
+        "/damaged" => (200, release(&url, "99.0.0", "bad", &sum)),
+        "/same" => (200, release(&url, update::VERSION, "good", &sum)),
+        "/older" => (200, release(&url, "0.0.9", "good", &sum)),
+        "/elsewhere" => (200, release("https://evil.example", "99.0.0", "good", &sum)),
+        "/good" => (200, "new app".into()),
+        "/bad" => (200, "new ap".into()),
+        _ => (404, "{}".into()),
+    } }).await;
+    *base.lock().unwrap() = fake.url.clone();
+    let http = crate::auth::client();
+    let ask = async |path: &str| update::check(&http, &format!("{}/{path}", fake.url), &fake.url, update::VERSION).await;
+    assert_eq!((ask("same").await, ask("older").await), (Ok(None), Ok(None)));
+    assert!(ask("elsewhere").await.is_err() && ask("missing").await.is_err());
+
+    let folder = std::env::temp_dir().join(format!("modarr-update-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let exe = folder.join("Modarr.exe");
+    std::fs::write(&exe, "old app").unwrap();
+    let damaged = ask("damaged").await.unwrap().unwrap();
+    assert!(update::install(&http, &damaged, &exe).await.unwrap_err().message.contains("damaged"));
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old app");
+    let newer = ask("newer").await.unwrap().unwrap();
+    update::install(&http, &newer, &exe).await.unwrap();
+    assert_eq!((std::fs::read_to_string(&exe).unwrap().as_str(), std::fs::read_to_string(folder.join("Modarr.old")).unwrap().as_str()), ("new app", "old app"));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Reads the real channel for a few seconds, without a sign-in. Run with: cargo test real_youtube -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "uses the internet"]
+async fn real_youtube() {
+    // Kept out of the code, which is for any channel.
+    let channel = std::fs::read_to_string(".test-channel").expect("put a channel link in .test-channel");
+    let auth = Arc::new(Auth::new(Platform::YouTube, "", "", None, Arc::new(MemoryVault::default())));
+    let yt = Arc::new(YouTube::new(source(&channel).unwrap(), auth));
+    let (tx, mut events) = mpsc::channel(500);
+    let job = tokio::spawn(yt.watch(tx));
+    let (mut said, mut odd) = (0, 0);
+    let _ = timeout(Duration::from_secs(12), async { while let Some(event) = events.next().await { match event {
+        Event::Said(c) => { said += 1; odd += usize::from(!(c.id.starts_with("LCC.") && c.id.len() == 44)); }
+        Event::Status { state, detail, .. } => println!("{state:?} {detail}"),
+        _ => {}
+    } } }).await;
+    println!("{said} messages, {odd} with an unexpected ID");
+    job.abort();
+}
