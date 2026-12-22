@@ -146,6 +146,12 @@ The first run also builds the image with the compilers, so it takes a while. The
 
 Found a problem? [Open an issue](https://github.com/massrider/modarr/issues).
 
+## AI disclosure
+
+Modarr was made with AI. Its code, tests, icon and this page were written by [Claude](https://claude.com/claude-code), directed by the maintainer, who decides what it does and what gets released.
+
+It is tested automatically and has been reviewed for security by AI, but no human security expert has audited it. The code is public so you can judge it for yourself.
+
 ## License
 
 Modarr is licensed under the [GNU Affero General Public License v3.0](LICENSE). That covers every version, including the ones released before the license file was added.
