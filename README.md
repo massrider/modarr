@@ -40,7 +40,7 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 - Send a message to one chat or both
 - Find messages by name or text
 - Small window that can stay on top of your game
-- One-click updates
+- One-click updates, installed only if they are signed by Modarr's maker
 
 <div align="center">
 <img src="images/small.png" alt="Modarr's small window with the mod buttons open under a message" width="320">
@@ -85,6 +85,8 @@ Read the code. These are the only places Modarr connects to:
 | Twitch | Sign-in, chat, mod actions | [`twitch.rs`](src/twitch.rs), [`signin.rs`](src/signin.rs) |
 | YouTube and Google | Sign-in, chat, mod actions | [`youtube.rs`](src/youtube.rs), [`signin.rs`](src/signin.rs) |
 | GitHub | Looking for and downloading updates | [`update.rs`](src/update.rs) |
+
+Updates are signed with a key that is not on GitHub, and Modarr refuses any that aren't. So even someone who broke into this GitHub account could not send a fake update to the copy you have.
 
 There is no tracking, no ads and no Modarr server. Your passwords are typed in your browser, never in Modarr. If you would rather not trust the download, [build it yourself](#building).
 </details>

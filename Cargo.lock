@@ -2233,6 +2233,7 @@ dependencies = [
  "open",
  "rand 0.9.5",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

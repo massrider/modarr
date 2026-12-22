@@ -1,5 +1,7 @@
 target/
 *.exe
+*.sig
+*.pem
 # Private notes and test settings
 PLAN.md
 .private-words

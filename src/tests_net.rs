@@ -447,23 +447,40 @@ fn a_twitch_link_gives_the_channel_and_nothing_else() {
     }
 }
 
-fn release(url: &str, version: &str, file: &str, sha256: &str) -> String {
-    json!({ "tag_name": format!("v{version}"), "assets": [{ "name": "LICENSES.txt" }, { "name": "Modarr.exe", "browser_download_url": format!("{url}/{file}"), "digest": format!("sha256:{sha256}") }] }).to_string()
+fn release(url: &str, version: &str, file: &str, signature: &str) -> String {
+    json!({ "tag_name": format!("v{version}"), "assets": [{ "name": "LICENSES.txt" }, { "name": "Modarr.exe", "browser_download_url": format!("{url}/{file}") },
+        { "name": "Modarr.exe.sig", "browser_download_url": format!("{url}/{signature}") }] }).to_string()
 }
 
 #[tokio::test]
-async fn an_update_replaces_the_file_only_when_it_arrives_whole() {
-    let good = { use sha2::Digest; sha2::Sha256::digest(b"new app").iter().map(|b| format!("{b:02x}")).collect::<String>() };
+async fn an_update_is_installed_only_when_it_is_genuine() {
+    use base64::engine::general_purpose::STANDARD;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
+    let (ours, theirs) = (Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap(), Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap());
+    let key = STANDARD.encode(ours.public_key());
+    let sign = |by: &Ed25519KeyPair, version: &str, file: &str| {
+        let sha256: String = Sha256::digest(file).iter().map(|b| format!("{b:02x}")).collect();
+        STANDARD.encode(by.sign(format!("Modarr {version} {sha256}").as_bytes())) + "\n"
+    };
+    let (good, old, forged) = (sign(&ours, "99.0.0", "new app"), sign(&ours, "0.0.9", "new app"), sign(&theirs, "99.0.0", "evil app"));
     let base = Arc::new(Mutex::new(String::new()));
-    let (b, sum) = (base.clone(), good.clone());
+    let b = base.clone();
     let fake = Fake::start(move |a| { let url = b.lock().unwrap().clone(); match a.path.as_str() {
-        "/newer" => (200, release(&url, "99.0.0", "good", &sum)),
-        "/damaged" => (200, release(&url, "99.0.0", "bad", &sum)),
-        "/same" => (200, release(&url, update::VERSION, "good", &sum)),
-        "/older" => (200, release(&url, "0.0.9", "good", &sum)),
-        "/elsewhere" => (200, release("https://evil.example", "99.0.0", "good", &sum)),
-        "/good" => (200, "new app".into()),
-        "/bad" => (200, "new ap".into()),
+        "/newer" => (200, release(&url, "99.0.0", "app", "good")),
+        "/swapped" => (200, release(&url, "99.0.0", "evil", "good")),
+        "/forged" => (200, release(&url, "99.0.0", "evil", "forged.sig")),
+        "/renamed" => (200, release(&url, "99.0.0", "app", "old")),
+        "/garbled" => (200, release(&url, "99.0.0", "app", "evil")),
+        "/unsigned" => (200, release(&url, "99.0.0", "app", "good").replace("Modarr.exe.sig", "notes.txt")),
+        "/same" => (200, release(&url, update::VERSION, "app", "good")),
+        "/older" => (200, release(&url, "0.0.9", "app", "old")),
+        "/elsewhere" => (200, release("https://evil.example", "99.0.0", "app", "good")),
+        "/app" => (200, "new app".into()),
+        "/evil" => (200, "evil app".into()),
+        "/good" => (200, good.clone()),
+        "/old" => (200, old.clone()),
+        "/forged.sig" => (200, forged.clone()),
         _ => (404, "{}".into()),
     } }).await;
     *base.lock().unwrap() = fake.url.clone();
@@ -471,16 +488,20 @@ async fn an_update_replaces_the_file_only_when_it_arrives_whole() {
     let ask = async |path: &str| update::check(&http, &format!("{}/{path}", fake.url), &fake.url, update::VERSION).await;
     assert_eq!((ask("same").await, ask("older").await), (Ok(None), Ok(None)));
     assert!(ask("elsewhere").await.is_err() && ask("missing").await.is_err());
+    assert!(ask("unsigned").await.unwrap_err().message.contains("not signed"));
 
     let folder = std::env::temp_dir().join(format!("modarr-update-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let exe = folder.join("Modarr.exe");
     std::fs::write(&exe, "old app").unwrap();
-    let damaged = ask("damaged").await.unwrap().unwrap();
-    assert!(update::install(&http, &damaged, &exe).await.unwrap_err().message.contains("damaged"));
-    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old app");
+    for bad in ["swapped", "forged", "renamed", "garbled"] {
+        let release = ask(bad).await.unwrap().unwrap();
+        assert!(update::install(&http, &release, &exe, &key).await.unwrap_err().message.contains("did not come from"), "{bad}");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old app", "{bad}");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "{bad} left something behind");
+    }
     let newer = ask("newer").await.unwrap().unwrap();
-    update::install(&http, &newer, &exe).await.unwrap();
+    update::install(&http, &newer, &exe, &key).await.unwrap();
     assert_eq!((std::fs::read_to_string(&exe).unwrap().as_str(), std::fs::read_to_string(folder.join("Modarr.old")).unwrap().as_str()), ("new app", "old app"));
     std::fs::remove_dir_all(folder).unwrap();
 }
