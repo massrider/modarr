@@ -3,6 +3,8 @@
 
 mod app;
 mod auth;
+#[cfg(windows)]
+mod install;
 mod model;
 mod signin;
 mod store;
@@ -33,6 +35,13 @@ fn vault() -> Arc<dyn auth::Vault> {
     return Arc::new(auth::SystemVault);
     #[cfg(not(windows))]
     return Arc::new(auth::MemoryVault::default());
+}
+
+/// Deletes everything that Modarr keeps on this PC. The sign-ins go first: they matter most.
+#[cfg(windows)]
+fn forget() -> model::Outcome<()> {
+    for name in model::Platform::ALL.map(model::Platform::key).into_iter().chain([app::GOOGLE_SECRET]) { vault().save(name, None)?; }
+    fs::remove_dir_all(folder()).map_err(|e| model::Failure::new(format!("Could not delete the history: {e}")))
 }
 
 fn boot() -> (App, Task<Message>) {
@@ -77,8 +86,16 @@ fn main() -> iced::Result {
         if n > 0 { std::thread::sleep(Duration::from_millis(100)); }
         matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
     });
-    if lock.as_ref().is_ok_and(is_taken) { return Ok(()); }
+    let is_running = lock.as_ref().is_ok_and(is_taken);
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == install::UNINSTALL) {
+        install::uninstall(is_running, || { drop(lock); forget() });
+        return Ok(());
+    }
+    if is_running { return Ok(()); }
     update::tidy();
+    #[cfg(windows)]
+    install::refresh();
     iced::application(boot, App::update, view::view)
         .title("Modarr")
         .theme(|_: &App| Theme::Dark)

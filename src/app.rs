@@ -10,6 +10,8 @@ use iced::{Size, Subscription, Task, keyboard, stream, time, window};
 use serde_json::{Value, json};
 use std::{hash::{Hash, Hasher}, sync::Arc, time::{Duration, Instant}};
 
+/// The name it has in Windows Credential Manager.
+pub const GOOGLE_SECRET: &str = "google-secret";
 pub const HOLD: Duration = Duration::from_millis(700);
 const MAX_ROWS: usize = 300;
 const LOOK_FOR_UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
@@ -41,6 +43,7 @@ pub enum Message {
     Edit(Field, String), Connect(Platform), SignIn(Platform), Code(Outcome<Code>), SignedIn(Platform, Outcome<String>), SignOut(Platform), SignedOut(Platform, Outcome<()>),
     /// True when someone asked. A check that runs by itself fails quietly.
     LookForUpdate(bool), Newest(bool, Outcome<Option<Release>>), Update, Updated(Outcome<()>),
+    Install, Installed(Outcome<()>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +100,8 @@ pub struct App {
     pub fields: Fields,
     pub units: u32,
     pub update: Update,
+    /// Running from wherever it was downloaded to, and not yet an app that Windows knows.
+    pub can_install: bool,
     pub icon: iced::widget::image::Handle,
     /// Opens a page in the browser. Tests swap it out.
     pub browse: fn(&str),
@@ -132,7 +137,7 @@ impl App {
             store, vault, twitch_auth, youtube_auth, twitch: None, youtube: None, waiting: Vec::new(), pointing: false, selected: None,
             person: Person::default(), tab: Tab::Messages, note: String::new(), hold: None, pinned: false, size: FULL,
             screen: if first { Screen::Connections } else { Screen::Chat }, find: None, draft: String::new(),
-            said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown,
+            said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
         };
         for platform in Platform::ALL { app.connect(platform); }
@@ -221,7 +226,7 @@ impl App {
     fn use_typed(&mut self) -> Outcome<()> {
         let (twitch, google_id, secret) = (self.fields.twitch_id.trim(), self.fields.google_id.trim(), self.fields.google_secret.trim().to_owned());
         if twitch != self.twitch_auth.client_id { self.twitch_auth = Arc::new(twitch_app(twitch, &self.vault)); self.connected[Platform::Twitch as usize].clear(); }
-        if !secret.is_empty() { self.vault.save("google-secret", Some(&secret))?; }
+        if !secret.is_empty() { self.vault.save(GOOGLE_SECRET, Some(&secret))?; }
         if !secret.is_empty() || google_id != self.youtube_auth.client_id {
             self.youtube_auth = Arc::new(google(google_id, &self.vault));
             // The running connection still holds the old ones.
@@ -532,8 +537,14 @@ impl App {
                 self.update = Update::Installing(release.version.clone());
                 return Task::perform(update::install_here(self.twitch_auth.http.clone(), release), Message::Updated);
             },
+            Message::Install => {
+                if let Err(e) = self.use_typed() { self.warn(e.message); return Task::none(); }
+                self.can_install = false;
+                return Task::perform(async { tokio::task::spawn_blocking(install).await.unwrap_or_else(|e| Err(Failure::new(e.to_string()))) }, Message::Installed);
+            }
+            Message::Installed(Err(e)) => { self.can_install = true; self.warn(format!("Modarr was NOT installed. {e}")); }
             // The new copy is waiting for this one to close.
-            Message::Updated(Ok(())) => return iced::exit(),
+            Message::Updated(Ok(())) | Message::Installed(Ok(())) => return iced::exit(),
             Message::Updated(Err(e)) => { self.update = Update::Unknown; self.warn(format!("Modarr was NOT updated. {e}")); }
         }
         Task::none()
@@ -565,9 +576,18 @@ impl App {
     }
 }
 
+#[cfg(windows)]
+fn can_install() -> bool { !crate::install::is_installed() }
+#[cfg(windows)]
+fn install() -> Outcome<()> { crate::install::install_and_start() }
+#[cfg(not(windows))]
+fn can_install() -> bool { false }
+#[cfg(not(windows))]
+fn install() -> Outcome<()> { Err(Failure::new("Only Windows has this.")) }
+
 fn twitch_app(id: &str, vault: &Arc<dyn Vault>) -> Auth { Auth::new(Platform::Twitch, "https://id.twitch.tv/oauth2/token", id.trim(), None, vault.clone()) }
 fn google(id: &str, vault: &Arc<dyn Vault>) -> Auth {
-    Auth::new(Platform::YouTube, "https://oauth2.googleapis.com/token", id, vault.load("google-secret"), vault.clone())
+    Auth::new(Platform::YouTube, "https://oauth2.googleapis.com/token", id, vault.load(GOOGLE_SECRET), vault.clone())
 }
 
 pub fn length(seconds: u32) -> String {

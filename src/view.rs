@@ -251,6 +251,10 @@ fn actions(app: &App) -> El<'_> {
 fn connections(app: &App) -> El<'_> {
     let first = app.is_first_open();
     let title = row![image(app.icon.clone()).width(34).height(34), text(if first { "Modarr" } else { "Connections" }).font(BOLD).size(28)].spacing(12).align_y(Center);
+    let install = app.can_install.then(|| container(row![
+        column![text("Install Modarr on this PC").font(BOLD), text("Gives it a folder of its own and adds it to Windows Search and the Start menu.").size(14).color(MUTED)].spacing(4).width(Fill),
+        button(text("Install").font(BOLD)).padding([11, 18]).style(control).on_press(Message::Install),
+    ].spacing(12).align_y(Center)).padding(16).style(|_| container::background(PANEL).border(Border { color: LINE, width: 1.0, radius: 8.into() })));
     let done = button(text(if first { "Open chat" } else { "Done" }).font(BOLD)).padding([12, 24]).style(primary).on_press(Message::Open(Screen::Chat));
     let left = DAILY_UNITS.saturating_sub(app.units) / 200;
     let youtube = section(app, Platform::YouTube, "youtube.com/@name", Field::YouTubeChannel, &app.fields.youtube,
@@ -273,7 +277,7 @@ fn connections(app: &App) -> El<'_> {
     let twitch = section(app, Platform::Twitch, "Channel name", Field::TwitchChannel, &app.fields.twitch, if app.link(Platform::Twitch).account.is_some() { String::new() } else { "Sign in to read and moderate Twitch chat.".into() });
     let rule = || container(space().width(Fill).height(1)).style(|_| container::background(EDGE));
     let about = row![text(format!("Modarr {VERSION}")).color(MUTED), space().width(Fill), update(app)].align_y(Center);
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app)).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app)).push(install).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 

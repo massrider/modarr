@@ -387,3 +387,20 @@ fn hostile_chat() {
     let _ = std::fs::remove_file("target/hostile-tiny-skia.png");
     assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image("target/hostile.png").unwrap());
 }
+
+#[test]
+fn installing_is_offered_only_until_it_is_done_and_keeps_what_was_typed() {
+    let mut a = app(FULL);
+    let _ = a.update(Message::Open(crate::app::Screen::Connections));
+    assert!(screen(&a).find("Install").is_err());
+    a.can_install = true;
+    let _ = a.update(Message::Edit(crate::app::Field::GoogleSecret, "typed".into()));
+    click(&mut a, "Install");
+    assert!(a.has_google_secret() && screen(&a).find("Install").is_err());
+    let _ = a.update(Message::Installed(Err(Failure::new("No."))));
+    assert_eq!(a.failed, ["Modarr was NOT installed. No."]);
+    assert!(screen(&a).find("Install").is_ok());
+    let _ = std::fs::remove_file("target/install-tiny-skia.png");
+    a.failed.clear();
+    assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image("target/install.png").unwrap());
+}

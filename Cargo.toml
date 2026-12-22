@@ -1,6 +1,6 @@
 [package]
 name = "modarr-desktop"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "Moderate Twitch and YouTube live chat from one window"
 repository = "https://github.com/massrider/modarr"
@@ -25,6 +25,7 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 iced_test = "=0.14.0"

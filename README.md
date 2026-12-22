@@ -26,7 +26,9 @@ Twitch and YouTube are the first two platforms. **More are planned.**
 
 ## Download
 
-**[Download Modarr.exe](https://github.com/massrider/modarr/releases/latest/download/Modarr.exe)** and open it. There is no installer.
+**[Download Modarr.exe](https://github.com/massrider/modarr/releases/latest/download/Modarr.exe)** and open it. Then click **Install** to add it to the Start menu and Windows Search. You can delete the download afterwards.
+
+It doesn't need administrator rights. It also works without installing.
 
 Windows may show a "Windows protected your PC" message because the app isn't signed. Click **More info**, then **Run anyway**.
 
@@ -131,6 +133,13 @@ On your PC. Sign-ins are in Windows Credential Manager. Settings, notes and 90 d
 <br>
 
 No. An update only replaces `Modarr.exe`.
+</details>
+
+<details>
+<summary><b>How do I remove it?</b></summary>
+<br>
+
+Like any other app: **Settings > Apps > Installed apps > Modarr > Uninstall**. It asks whether to delete your chat history, notes, settings and sign-ins too.
 </details>
 
 ## Building
