@@ -9,14 +9,15 @@
 [![Latest release](https://img.shields.io/github/v/release/massrider/modarr?label=release&color=66b5ff)](https://github.com/massrider/modarr/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/massrider/modarr/Modarr.exe?label=downloads&color=66b5ff)](https://github.com/massrider/modarr/releases)
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-66b5ff)](#download)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-66b5ff)](LICENSE)
 
-[Download](#download) • [Features](#features) • [Setup](#setup) • [FAQ](#faq) • [Source](#source) • [Report a bug](https://github.com/massrider/modarr/issues)
+[Download](#download) • [Features](#features) • [Setup](#setup) • [FAQ](#faq) • [Building](#building) • [Report a bug](https://github.com/massrider/modarr/issues)
 
 <img src="images/full.png" alt="Modarr's main window: Twitch and YouTube chat in one list, with one person's messages and the mod tools beside it" width="95%">
 
 </div>
 
-Modarr is a free desktop app for Windows that puts Twitch and YouTube chat in one list, with delete, timeout and ban one click away. It works with any channel you moderate, and all of its code is here to read.
+Modarr is a free, open source desktop app for Windows that puts Twitch and YouTube chat in one list, with delete, timeout and ban one click away. It works with any channel you moderate.
 
 > [!NOTE]
 > Modarr is new. Try a timeout on a test account before you rely on it during a stream, and please [report anything odd](https://github.com/massrider/modarr/issues).
@@ -79,7 +80,7 @@ Read the code. These are the only places Modarr connects to:
 | YouTube and Google | Sign-in, chat, mod actions | [`youtube.rs`](src/youtube.rs), [`signin.rs`](src/signin.rs) |
 | GitHub | Looking for and downloading updates | [`update.rs`](src/update.rs) |
 
-There is no tracking, no ads and no Modarr server. Your passwords are typed in your browser, never in Modarr. If you would rather not trust the download, [build it yourself](#source).
+There is no tracking, no ads and no Modarr server. Your passwords are typed in your browser, never in Modarr. If you would rather not trust the download, [build it yourself](#building).
 </details>
 
 <details>
@@ -124,9 +125,9 @@ On your PC. Sign-ins are in Windows Credential Manager. Settings, notes and 90 d
 No. An update only replaces `Modarr.exe`.
 </details>
 
-## Source
+## Building
 
-Modarr is free to use, and you are welcome to read the code and build it yourself. You need Docker on Linux:
+You need Docker on Linux:
 
 ```sh
 git clone https://github.com/massrider/modarr
@@ -138,6 +139,12 @@ cd modarr
 The first run also builds the image with the compilers, so it takes a while. The tests use stand-ins for Twitch, YouTube and Google and never touch a real channel.
 
 Found a problem? [Open an issue](https://github.com/massrider/modarr/issues).
+
+## License
+
+Modarr is licensed under the [GNU Affero General Public License v3.0](LICENSE). That covers every version, including the ones released before the license file was added.
+
+You can use, study, change and share it for free. If you share a changed version, or let people use one over a network, you have to give them its source code under the same license.
 
 ## Credits
 

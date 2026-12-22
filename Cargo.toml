@@ -4,6 +4,7 @@ version = "0.3.1"
 edition = "2024"
 description = "Moderate Twitch and YouTube live chat from one window"
 repository = "https://github.com/massrider/modarr"
+license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]

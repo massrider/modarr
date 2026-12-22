@@ -8,7 +8,7 @@ from pathlib import Path
 
 meta = json.load(sys.stdin)
 used = {n["id"] for n in meta["resolve"]["nodes"]}
-parts = ["Font: Atkinson Hyperlegible Next\n\n" + Path("assets/OFL.txt").read_text()]
+parts = ["Modarr\nhttps://github.com/massrider/modarr\n\n" + Path("LICENSE").read_text(), "Font: Atkinson Hyperlegible Next\n\n" + Path("assets/OFL.txt").read_text()]
 missing = []
 for p in sorted(meta["packages"], key=lambda p: p["name"]):
     if p["id"] not in used or p["source"] is None:
