@@ -194,6 +194,13 @@ No. An update only replaces `Modarr.exe`.
 </details>
 
 <details>
+<summary><b>What are Stable and Nightly?</b></summary>
+<br>
+
+Two update channels, chosen in **Settings > Updates**. **Stable** gets the bundled releases (0.9.0, 0.10.0). **Nightly** also gets the small fixes in between (0.9.1, 0.9.2) as soon as they are out; they are marked as pre-releases on GitHub and only the newest five are kept. Switching back to Stable never installs an older version: you stay where you are until the next stable release.
+</details>
+
+<details>
 <summary><b>How do I remove it?</b></summary>
 <br>
 
