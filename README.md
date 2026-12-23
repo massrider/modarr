@@ -44,6 +44,7 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 - Find messages by name or text
 - Emotes from Twitch, YouTube, 7TV, BTTV and FFZ, moving, still or off
 - Two layouts: Minimal, which is just the chat, and Classic, with larger text and a panel beside it
+- Light, dark, or the same as Windows
 - Themes you can make and share: colours, and the font and size of the chat
 - Small window that can stay on top of your game
 - One-click updates, installed only if they are signed by Modarr's maker
@@ -79,6 +80,8 @@ Open **Settings** and enter the channel you moderate. What else you need depends
 4. Copy the client ID and secret into Modarr and click **Sign in to YouTube**.
 
 ## Themes
+
+The built-in theme, Modarr, comes light or dark: **Settings → Light or dark** picks one, or **System** to follow Windows. Imported themes keep their own colours.
 
 **Settings → Theme** has **Save as file**, which writes the theme in use to a small text file. Change it in any text editor, then **Import theme**. Share the file and anyone can import it. Modarr keeps a copy, so the file can be moved or deleted afterwards.
 

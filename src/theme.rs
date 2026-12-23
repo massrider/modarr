@@ -65,6 +65,23 @@ const NAME_COLORS: [Color; NAMES] = {
     all
 };
 
+/// The built-in theme on a light background: the same greys and blue, darker where words have to stay readable.
+pub const MODARR_LIGHT: Palette = Palette {
+    background: color!(0xf6f6f7), panel: color!(0xebebee), raised: color!(0xdcdde2), hover: color!(0xe4e4e8), control: color!(0xe0e0e5),
+    border: color!(0xc9c9d0), line: color!(0xa9a9b2), text: color!(0x1b1b1f), muted: color!(0x55555e), bright: color!(0x000000),
+    accent: color!(0x1f66b3), accent_hover: color!(0x17599e), on_accent: color!(0xffffff), chosen: color!(0xd3e3f5), selection: color!(0xb5d0ef),
+    live: color!(0xd92b35), notice: color!(0x7f5200), twitch: color!(0x6236c9), youtube: color!(0xb3261e), switch_on: color!(0x1f66b3), switch_off: color!(0x9d9da6),
+    ban_track: color!(0xa3322a), ban_fill: color!(0x6b170f), ban_border: color!(0x7f1d14), on_ban: color!(0xffffff),
+    names: LIGHT_NAMES, name_count: 6,
+};
+const LIGHT_NAMES: [Color; NAMES] = {
+    let mut all = [Color::BLACK; NAMES];
+    let six = [color!(0x1f5fbf), color!(0x3d5c80), color!(0x8338a8), color!(0xa82c66), color!(0x9a4f0c), color!(0x7a6200)];
+    let mut i = 0;
+    while i < 6 { all[i] = six[i]; i += 1; }
+    all
+};
+
 impl Palette {
     pub fn names(&self) -> &[Color] { &self.names[..self.name_count] }
     /// Pairs of words and what is behind them that are hard to read.
@@ -101,6 +118,8 @@ pub struct Skin {
 
 impl Skin {
     pub fn built_in() -> Self { Self { name: BUILT_IN.into(), font: None, size: None, palette: MODARR, ignored: Vec::new() } }
+    /// The built-in theme, light or dark.
+    pub fn built_in_for(light: bool) -> Self { Self { palette: if light { MODARR_LIGHT } else { MODARR }, ..Self::built_in() } }
 
     /// Checks a file. Only colours, a name, a font name and a number are taken from it.
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
@@ -154,6 +173,7 @@ impl Skin {
     /// iced's own theme for what it draws by itself. The built-in one is exactly iced's dark theme, as before themes.
     pub fn iced(&self) -> iced::Theme {
         if self.palette == MODARR { return iced::Theme::Dark; }
+        if self.palette == MODARR_LIGHT { return iced::Theme::Light; }
         let p = self.palette;
         iced::Theme::custom(self.name.clone(), iced::theme::Palette { background: p.background, text: p.text, primary: p.accent, success: p.switch_on, warning: p.notice, danger: p.ban_fill })
     }
@@ -192,6 +212,9 @@ mod tests {
     #[test]
     fn the_built_in_theme_is_readable_and_survives_a_file() {
         assert_eq!(MODARR.hard_to_read(), Vec::<String>::new());
+        assert_eq!(MODARR_LIGHT.hard_to_read(), Vec::<String>::new());
+        // People's own colours are made readable when they are drawn, but the ones Modarr picks start readable.
+        for c in MODARR_LIGHT.names() { assert!(c.relative_contrast(MODARR_LIGHT.background) >= READABLE, "{c:?}"); }
         let built_in = Skin::built_in();
         assert_eq!(Skin::read(built_in.write().as_bytes()).unwrap(), built_in);
     }

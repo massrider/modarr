@@ -1,5 +1,5 @@
 //! What the screens look like. Colours and layout follow the design canvas.
-use crate::app::{App, DAILY_UNITS, FULL, Field, HOLD, Look, Message, SMALL, Screen, Tab, Update, is_today, length};
+use crate::app::{App, Brightness, DAILY_UNITS, FULL, Field, HOLD, Look, Message, SMALL, Screen, Tab, Update, is_today, length};
 use crate::emotes::{Motion, Piece};
 use crate::line::{Line, Pile, Span, room};
 use crate::minimal;
@@ -319,6 +319,8 @@ fn settings(app: &App) -> El<'_> {
     let what = match app.look { Look::Minimal => "Just the chat, close together. Pick a message to see who wrote it.", Look::Classic => "More room, larger text, and a panel beside the chat." };
     let layout = choice("Layout", what.into(), pal().muted, Look::ALL.map(|l| (l.name(), app.look == l, Message::Look(l))));
     let theme = themes(app);
+    let what = if app.skin.name == BUILT_IN { "For the Modarr theme. System follows Windows.".to_owned() } else { format!("For the Modarr theme. \"{}\" has its own colours.", app.skin.name) };
+    let light = choice("Light or dark", what, pal().muted, Brightness::ALL.map(|b| (b.name(), app.brightness == b, Message::Brightness(b))));
     let silent = app.emotes.trouble();
     let (what, tone) = if app.emotes.motion == Motion::Off { ("They show as plain words.".into(), pal().muted) }
         else if silent.is_empty() { ("From Twitch, YouTube, 7TV, BTTV and FFZ. The last three are asked for the emotes of your channel.".into(), pal().muted) }
@@ -350,7 +352,7 @@ fn settings(app: &App) -> El<'_> {
     let about = row![text(format!("Modarr {VERSION}")).color(pal().muted), space().width(Fill), update(app)].align_y(Center);
     // The channel boxes are the open tab's.
     let which = (app.tabs.len() > 1).then(|| text(format!("Channels of tab {} of {}: {}", app.open + 1, app.tabs.len(), app.current().name())).font(BOLD));
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(updates).push(about).spacing(22).max_width(760);
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(light).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(updates).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 
@@ -430,5 +432,5 @@ pub fn segment(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 }
 fn switch(theme: &Theme, status: toggler::Status) -> toggler::Style {
     let (toggler::Status::Active { is_toggled } | toggler::Status::Hovered { is_toggled } | toggler::Status::Disabled { is_toggled }) = status;
-    toggler::Style { background: if is_toggled { pal().switch_on } else { pal().switch_off }.into(), foreground: pal().bright.into(), text_color: Some(pal().text), background_border_width: 0.0, foreground_border_width: 0.0, ..toggler::default(theme, status) }
+    toggler::Style { background: if is_toggled { pal().switch_on } else { pal().switch_off }.into(), foreground: Color::WHITE.into(), text_color: Some(pal().text), background_border_width: 0.0, foreground_border_width: 0.0, ..toggler::default(theme, status) }
 }

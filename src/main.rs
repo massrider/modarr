@@ -54,7 +54,7 @@ fn boot() -> (App, Task<Message>) {
         Ok(store) => (store, None),
         Err(e) => (store::Store::in_memory(), Some(format!("History and notes will not be saved: {e}"))),
     };
-    (App::new(store, vault(), problem), Task::batch(FONTS.map(|f| iced::font::load(f).map(|_| Message::Fonts)).into_iter().chain([Task::done(Message::LookForUpdate(false))])))
+    (App::new(store, vault(), problem), Task::batch(FONTS.map(|f| iced::font::load(f).map(|_| Message::Fonts)).into_iter().chain([Task::done(Message::LookForUpdate(false)), iced::system::theme().map(Message::SystemTheme)])))
 }
 
 /// Windows looks for system files such as dwmapi.dll beside the .exe first. People run Modarr from

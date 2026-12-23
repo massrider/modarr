@@ -37,6 +37,13 @@ impl Look {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab { Messages, Notes, Actions }
+/// Light or dark, for the built-in theme. Imported themes have their own colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Brightness { Light, Dark, System }
+impl Brightness {
+    pub const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+    pub fn name(self) -> &'static str { match self { Self::Light => "Light", Self::Dark => "Dark", Self::System => "System" } }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field { TwitchChannel, TwitchId, YouTubeChannel, GoogleId, GoogleSecret }
 
@@ -56,6 +63,9 @@ pub enum Message {
     AutoUpdate(bool), AutoInstalled(Release, Outcome<std::path::PathBuf>), Restart,
     Install, Installed(Outcome<()>),
     /// A theme by its name.
+    Brightness(Brightness),
+    /// Windows' own light or dark, at the start and whenever it changes.
+    SystemTheme(iced::theme::Mode),
     Skin(String), ImportSkin, Imported(Outcome<Option<Vec<u8>>>), RemoveSkin, SaveSkin, SavedSkin(Outcome<bool>),
     /// Chat tabs, by their place in the bar. TabChannels opens the settings for its channels.
     OpenTab(usize), AddTab, CloseTab(usize), TabChannels(usize),
@@ -163,6 +173,9 @@ pub struct App {
     pub screen: Screen,
     pub look: Look,
     pub skin: Skin,
+    pub brightness: Brightness,
+    /// What Windows uses. Dark until it says.
+    system_light: bool,
     /// Imported themes. The built-in one is not in here.
     pub skins: Vec<Skin>,
     /// What is wrong with the theme in use, if anything: hard to read, a font that is missing.
@@ -235,12 +248,14 @@ impl App {
         // Each is kept as the file it came from, and checked again here like any file.
         let files: Vec<String> = store.get("themes").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let skins: Vec<Skin> = files.iter().filter_map(|f| Skin::read(f.as_bytes()).ok()).collect();
-        let skin = store.get("colors").and_then(|name| skins.iter().find(|s| s.name == name).cloned()).unwrap_or_else(Skin::built_in);
+        // Dark is what Modarr was before it had a choice.
+        let brightness = Brightness::ALL.into_iter().find(|b| store.get("brightness").as_deref() == Some(b.name())).unwrap_or(Brightness::Dark);
+        let skin = store.get("colors").and_then(|name| skins.iter().find(|s| s.name == name).cloned()).unwrap_or_else(|| Skin::built_in_for(brightness == Brightness::Light));
         let mut app = Self {
             next_tab: tabs.len() as u64, tabs, open, twitch_run: 0, accounts,
             store, vault, twitch_auth, youtube_auth, pointing: false, selected: None,
             person: Person::default(), tab: Tab::Messages, note: String::new(), hold: None, pinned: false, size: FULL,
-            screen: if first { Screen::Settings } else { Screen::Chat }, look, skin_note: note(&skin), iced_theme: skin.iced(), skin, skins, emotes: Emotes::new(motion), find: None, draft: String::new(),
+            screen: if first { Screen::Settings } else { Screen::Chat }, look, skin_note: note(&skin), iced_theme: skin.iced(), skin, skins, brightness, system_light: false, emotes: Emotes::new(motion), find: None, draft: String::new(),
             said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, auto_update, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
         };
@@ -296,6 +311,12 @@ impl App {
             .and_then(|()| self.store.set("twitchChannel", first[0].trim())).and_then(|()| self.store.set("youtubeChannel", first[1].trim()));
         self.kept(saved);
     }
+    /// The built-in theme as light or dark as asked.
+    fn built_in(&self) -> Skin {
+        Skin::built_in_for(match self.brightness { Brightness::Light => true, Brightness::Dark => false, Brightness::System => self.system_light })
+    }
+    /// Puts the right brightness on, when the built-in theme is in use.
+    fn rebright(&mut self) { if self.skin.name == BUILT_IN { let skin = self.built_in(); if skin != self.skin { self.wear(skin); } } }
     fn keep_skins(&mut self) {
         let files: Vec<String> = self.skins.iter().map(Skin::write).collect();
         let saved = self.store.set("themes", &json!(files).to_string());
@@ -732,7 +753,7 @@ impl App {
             }
             Message::Look(look) => { self.look = look; let saved = self.store.set("theme", look.name()); self.kept(saved); }
             Message::Skin(name) => {
-                let Some(skin) = self.skins.iter().find(|s| s.name == name).cloned().or_else(|| (name == BUILT_IN).then(Skin::built_in)) else { return Task::none() };
+                let Some(skin) = self.skins.iter().find(|s| s.name == name).cloned().or_else(|| (name == BUILT_IN).then(|| self.built_in())) else { return Task::none() };
                 self.wear(skin);
             }
             Message::ImportSkin => return window::latest().and_then(|id| window::run(id, crate::files::owner)).then(|owner| Task::perform(crate::files::open(owner), Message::Imported)),
@@ -755,7 +776,7 @@ impl App {
                 let name = self.skin.name.clone();
                 self.skins.retain(|s| s.name != name);
                 self.keep_skins();
-                self.wear(Skin::built_in());
+                self.wear(self.built_in());
                 self.say(format!("Removed the theme \"{name}\"."));
             }
             Message::SaveSkin => {
@@ -764,6 +785,13 @@ impl App {
             }
             Message::SavedSkin(Ok(saved)) => if saved { self.say("Saved the theme. Change it in any text editor, then import it."); },
             Message::SavedSkin(Err(e)) => self.warn(e.message),
+            Message::Brightness(b) => {
+                self.brightness = b;
+                let saved = self.store.set("brightness", b.name());
+                self.kept(saved);
+                self.rebright();
+            }
+            Message::SystemTheme(mode) => { self.system_light = mode == iced::theme::Mode::Light; self.rebright(); }
             Message::Motion(motion) => { self.emotes.motion = motion; self.emotes.stale = true; let saved = self.store.set("emotes", motion.name()); self.kept(saved); }
             Message::Emotes(arrived) => { let hold = self.holding_still(); self.emotes.arrive(arrived, hold); }
             Message::Opened(id) => return window::scale_factor(id).map(Message::Scale),
@@ -868,6 +896,7 @@ impl App {
         Subscription::batch(youtube.chain([
             twitch,
             time::every(LOOK_FOR_UPDATE_EVERY).map(|_| Message::LookForUpdate(false)),
+            iced::system::theme_changes().map(Message::SystemTheme),
             window::resize_events().map(|(_, size)| Message::Resized(size)), keys, hold,
             // Emotes are drawn at the exact size of the screen's pixels.
             window::events().filter_map(|(id, event)| match event { window::Event::Opened { .. } | window::Event::Rescaled(_) => Some(Message::Opened(id)), _ => None }),

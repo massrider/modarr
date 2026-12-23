@@ -763,3 +763,52 @@ fn updates_install_by_themselves_only_when_asked_and_never_restart_alone() {
     assert_eq!((a.update.clone(), a.failed.clone()), (crate::app::Update::Ready(release), vec!["Version 99.0.0 did NOT install by itself. The download failed.".to_owned()]));
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn light_dark_and_system_change_the_built_in_theme_only() {
+    use crate::app::Brightness;
+    use crate::theme::{MODARR, MODARR_LIGHT};
+    use iced::theme::Mode;
+    let path = std::env::temp_dir().join(format!("modarr-light-{}.db", std::process::id()));
+    let open = || App::new(Store::open(&path).unwrap(), Arc::new(MemoryVault::default()), None);
+    let mut a = open();
+    assert_eq!((a.brightness, a.skin.palette), (Brightness::Dark, MODARR), "as before there was a choice");
+    let _ = a.update(Message::Brightness(Brightness::Light));
+    assert_eq!((a.skin.palette, a.iced_theme.clone()), (MODARR_LIGHT, Theme::Light));
+    let _ = a.update(Message::Brightness(Brightness::System));
+    assert_eq!(a.skin.palette, MODARR, "Windows has not said, so dark");
+    let _ = a.update(Message::SystemTheme(Mode::Light));
+    assert_eq!(a.skin.palette, MODARR_LIGHT);
+    // An imported theme keeps its colours whatever Windows does.
+    let _ = a.update(Message::Imported(Ok(Some(PAPER.as_bytes().to_vec()))));
+    let paper = a.skin.palette;
+    let _ = a.update(Message::SystemTheme(Mode::Dark));
+    assert_eq!(a.skin.palette, paper);
+    let _ = a.update(Message::Skin("Modarr".into()));
+    assert_eq!(a.skin.palette, MODARR, "back to the built-in one, as dark as Windows");
+    drop(a);
+    let a = open();
+    assert_eq!(a.brightness, Brightness::System, "kept");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Writes pictures of the light built-in theme to look at.
+#[test]
+#[ignore = "makes pictures to look at"]
+fn look_light() {
+    for (look, size) in [(Look::Minimal, FULL), (Look::Classic, FULL), (Look::Minimal, SMALL)] {
+        let mut a = app(size);
+        let _ = a.update(Message::Look(look));
+        let _ = a.update(Message::Brightness(crate::app::Brightness::Light));
+        net(&mut a, Event::Said(Chat { from: Some("guest_streamer".into()), color: Some([0xf0, 0xf0, 0x40]), ..chat("y", Platform::Twitch, "yellow_name", "a pale yellow name") }));
+        select(&mut a, Platform::Twitch, "c");
+        let name = format!("target/look-light-{}-{}", look.name(), size.width);
+        let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
+        assert!(screen(&a).snapshot(&a.iced_theme).unwrap().matches_image(format!("{name}.png")).unwrap());
+    }
+    let mut a = app(FULL);
+    let _ = a.update(Message::Brightness(crate::app::Brightness::Light));
+    a.screen = Screen::Settings;
+    let _ = std::fs::remove_file("target/look-light-settings-tiny-skia.png");
+    assert!(screen(&a).snapshot(&a.iced_theme).unwrap().matches_image("target/look-light-settings.png").unwrap());
+}
