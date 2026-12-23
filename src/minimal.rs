@@ -11,7 +11,7 @@ const SMALLER: u32 = 12;
 
 pub fn chat_screen(app: &App) -> El<'_> {
     // Everything that comes and goes sits above the chat, which hangs from the bottom.
-    let mut all = column![bar(app), crate::view::tabs(app, SIZE, [4, 8])];
+    let mut all = column![bar(app)];
     if let Some(find) = &app.find { all = all.push(input("Name or text", find).id("find").on_input(Message::Find)); }
     for p in Platform::ALL { all = all.push(trouble(app, p, flat)); }
     let mut chat = stack![list(app, line)];
@@ -29,28 +29,33 @@ pub fn chat_screen(app: &App) -> El<'_> {
 
 fn flat(label: &str, message: Message) -> El<'_> { button(text(label).size(SIZE)).padding([5, 8]).style(bare).on_press(message).into() }
 
+/// The tabs with the window's own buttons, then the open tab's Twitch and YouTube with Find.
 fn bar(app: &App) -> El<'_> {
     // The narrowest window has to fit everything, with an update waiting too.
     let small = app.is_small();
     let pad = if small { [5, 5] } else { [5, 8] };
     let flat = |label, message| button(text(label).size(SIZE)).padding(pad).style(bare).on_press(message);
-    let mut bar = row![].align_y(Center);
-    for p in Platform::ALL {
-        let link = app.link(p);
-        let mut label = row![text(p.name()).font(BOLD).size(SIZE).color(if link.hidden { pal().muted } else { tint(p) })].spacing(6).align_y(Center);
-        label = label.push(if link.hidden { text("hidden").size(SMALLER).color(pal().muted).into() } else { dot(link.state) });
-        bar = bar.push(button(label).padding(pad).style(bare).on_press(Message::ToggleShow(p)));
-    }
-    bar = bar.push(space().width(Fill));
+    // When the tabs take two lines, the buttons stay on the first.
+    let mut top = row![crate::view::tabs(app, SIZE, [4, 8])].align_y(iced::Top);
     match &app.update {
-        Update::Ready(_) => bar = bar.push(button(text("Update").font(BOLD).size(SIZE)).padding(pad).style(primary).on_press(Message::Update)),
-        Update::Installing(_) => bar = bar.push(text("Updating.").size(SIZE).color(pal().muted)),
+        Update::Ready(_) => top = top.push(button(text("Update").font(BOLD).size(SIZE)).padding(pad).style(primary).on_press(Message::Update)),
+        Update::Installing(_) => top = top.push(text("Updating.").size(SIZE).color(pal().muted)),
         _ => {}
     }
     let (size, resize) = if small { ("Full", FULL) } else { ("Small", SMALL) };
     let on_top = button(text(if small { "Top" } else { "On top" }).size(SIZE)).padding(pad).style(segment(app.pinned)).on_press(Message::TogglePin);
-    bar = bar.push(flat("Find", Message::ToggleFind)).push(on_top).push(flat(size, Message::Resize(resize))).push(flat("Settings", Message::Open(Screen::Settings)));
-    container(bar).width(Fill).style(|_| container::background(pal().panel)).into()
+    top = top.push(on_top).push(flat(size, Message::Resize(resize))).push(flat("Settings", Message::Open(Screen::Settings)));
+    let mut platforms = row![].align_y(Center);
+    for p in Platform::ALL {
+        let link = app.link(p);
+        let mut label = row![text(p.name()).font(BOLD).size(SIZE).color(if link.hidden { pal().muted } else { tint(p) })].spacing(6).align_y(Center);
+        label = label.push(if link.hidden { text("hidden").size(SMALLER).color(pal().muted).into() } else { dot(link.state) });
+        platforms = platforms.push(button(label).padding(pad).style(bare).on_press(Message::ToggleShow(p)));
+    }
+    platforms = platforms.push(space().width(Fill)).push(flat("Find", Message::ToggleFind));
+    column![container(top).padding([2, 4]).width(Fill).style(|_| container::background(pal().panel))]
+        .push(crate::view::tab_menu(app, SIZE, [4, 8]))
+        .push(container(platforms).width(Fill).style(|_| container::background(pal().panel))).into()
 }
 
 fn line<'a>(app: &'a App, c: &'a Chat) -> El<'a> {

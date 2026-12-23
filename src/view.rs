@@ -36,10 +36,11 @@ fn chat_screen(app: &App) -> El<'_> {
     for p in Platform::ALL { left = left.push(trouble(app, p, tool)); }
     let left = left.push(failed(app, tool)).push(list(app, line)).push(status(app)).push(composer(app)).width(Fill).height(Fill);
     let body: El<'_> = if app.is_small() { left.into() } else { row![left, person(app, None)].into() };
-    column![header(app), tabs(app, 15, [7, 12])].push(container(body).height(Fill)).into()
+    column![header(app)].push(container(body).height(Fill)).into()
 }
 
-/// The tab bar: one button for each group of channels, and + for a new one. A dot marks one with new messages.
+/// The tabs: one button for each group of channels, and + for a new one. A dot marks one with new messages.
+/// They go first on the top row: the Twitch and YouTube row under them is the open tab's.
 pub fn tabs(app: &App, size: u32, pad: [u16; 2]) -> El<'_> {
     let mut all = Row::new().spacing(2).align_y(Center);
     for (i, tab) in app.tabs.iter().enumerate() {
@@ -52,35 +53,44 @@ pub fn tabs(app: &App, size: u32, pad: [u16; 2]) -> El<'_> {
         if open { all = all.push(button(text("…").size(size)).padding(pad).style(bare).on_press(Message::TabMenu(i))); }
     }
     all = all.push(button(text("+").font(BOLD).size(size)).padding(pad).style(bare).on_press(Message::AddTab));
-    let mut bar = column![all.wrap()];
-    if let Some(i) = app.menu {
-        let mut menu = row![button(text("Channels…").size(size)).padding(pad).style(bare).on_press(Message::Open(Screen::Settings))].spacing(8).align_y(Center);
-        if app.tabs.len() > 1 { menu = menu.push(button(text("Close tab").size(size)).padding(pad).style(bare).on_press(Message::CloseTab(i))); }
-        bar = bar.push(menu);
-    }
-    container(bar.spacing(2)).padding([3, 6]).width(Fill).style(|_| container::background(pal().panel)).into()
+    container(all.wrap()).width(Fill).into()
+}
+
+/// The open tab's menu, under the top row.
+pub fn tab_menu(app: &App, size: u32, pad: [u16; 2]) -> Option<El<'_>> {
+    let i = app.menu?;
+    let mut menu = row![button(text("Channels…").size(size)).padding(pad).style(bare).on_press(Message::Open(Screen::Settings))].spacing(8).align_y(Center);
+    if app.tabs.len() > 1 { menu = menu.push(button(text("Close tab").size(size)).padding(pad).style(bare).on_press(Message::CloseTab(i))); }
+    Some(container(menu).padding([0, 6]).width(Fill).style(|_| container::background(pal().panel)).into())
 }
 
 fn header(app: &App) -> El<'_> {
     let small = app.is_small();
-    let mut bar = row![image(app.icon.clone()).width(24).height(24)].spacing(if small { 10 } else { 12 }).align_y(Center);
-    if !small { bar = bar.push(text("Modarr").font(BOLD).size(18)); }
+    let mut tools = row![].spacing(if small { 8 } else { 12 }).align_y(Center);
+    if !small && has_update(app) { tools = tools.push(update(app)); }
+    tools = tools.push(toggler(app.pinned).label(if small { "Top" } else { "Stay on top" }).text_size(15).size(22).spacing(8).on_toggle(|_| Message::TogglePin).style(switch));
+    if small { tools = tools.push(tool("Full", Message::Resize(FULL))); }
+    else { tools = tools.push(tool("Settings", Message::Open(Screen::Settings))).push(tool("Small window", Message::Resize(SMALL))); }
+    // When the tabs take two lines, the buttons stay on the first.
+    let mut top = row![].spacing(if small { 8 } else { 12 }).align_y(iced::Top);
+    if !small { top = top.push(container(row![image(app.icon.clone()).width(24).height(24), text("Modarr").font(BOLD).size(18)].spacing(12).align_y(Center)).center_y(36)); }
+    top = top.push(if small { tabs(app, 14, [4, 8]) } else { tabs(app, 15, [7, 12]) }).push(tools);
+    let mut platforms = row![].spacing(if small { 10 } else { 12 }).align_y(Center);
     for p in Platform::ALL {
         let link = app.link(p);
         let mut label = row![text(p.name()).font(BOLD).size(15).color(if link.hidden { pal().muted } else { tint(p) }), dot(link.state)].spacing(7).align_y(Center);
         if link.hidden { label = label.push(text("hidden").size(14).color(pal().muted)); }
-        bar = bar.push(button(label).padding(if small { [8, 4] } else { [8, 12] }).style(if small { bare } else { control }).on_press(Message::ToggleShow(p)));
+        platforms = platforms.push(button(label).padding(if small { [8, 4] } else { [8, 12] }).style(if small { bare } else { control }).on_press(Message::ToggleShow(p)));
     }
-    bar = bar.push(space().width(Fill));
+    platforms = platforms.push(space().width(Fill));
     if !small {
-        if has_update(app) { bar = bar.push(update(app)); }
-        if let Some(find) = &app.find { bar = bar.push(input("Name or text", find).id("find").on_input(Message::Find).width(220)); }
-        bar = bar.push(tool(if app.find.is_some() { "Close" } else { "Find" }, Message::ToggleFind));
+        if let Some(find) = &app.find { platforms = platforms.push(input("Name or text", find).id("find").on_input(Message::Find).width(220)); }
+        platforms = platforms.push(tool(if app.find.is_some() { "Close" } else { "Find" }, Message::ToggleFind));
     }
-    bar = bar.push(toggler(app.pinned).label(if small { "Top" } else { "Stay on top" }).text_size(15).size(22).spacing(8).on_toggle(|_| Message::TogglePin).style(switch));
-    if small { bar = bar.push(tool("Full", Message::Resize(FULL))); }
-    else { bar = bar.push(tool("Settings", Message::Open(Screen::Settings))).push(tool("Small window", Message::Resize(SMALL))); }
-    container(bar).padding(if small { [8, 10] } else { [10, 16] }).width(Fill).style(|_| container::background(pal().panel)).into()
+    let pad = if small { [8, 10] } else { [10, 16] };
+    column![container(top).padding(pad).width(Fill).style(|_| container::background(pal().panel))]
+        .push(tab_menu(app, 15, [7, 12]))
+        .push(container(platforms).padding(Padding::from(pad).top(0)).width(Fill).style(|_| container::background(pal().panel))).into()
 }
 
 fn has_update(app: &App) -> bool { matches!(app.update, Update::Ready(_) | Update::Installing(_)) }

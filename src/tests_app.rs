@@ -720,7 +720,7 @@ fn tabs_come_back_after_a_restart_and_the_first_stays_where_0_7_0_looks() {
 #[test]
 #[ignore = "makes pictures to look at"]
 fn look_tabs() {
-    for (look, size) in [(Look::Minimal, Size::new(900.0, 300.0)), (Look::Minimal, Size::new(380.0, 300.0)), (Look::Classic, Size::new(1180.0, 300.0))] {
+    for (look, size) in [(Look::Minimal, Size::new(900.0, 300.0)), (Look::Minimal, Size::new(380.0, 300.0)), (Look::Classic, Size::new(1180.0, 300.0)), (Look::Classic, Size::new(400.0, 300.0))] {
         let mut a = app(size);
         let _ = a.update(Message::Look(look));
         second_tab(&mut a);
