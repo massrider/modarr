@@ -1,6 +1,6 @@
 [package]
 name = "modarr-desktop"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Moderate Twitch and YouTube live chat from one window"
 repository = "https://github.com/massrider/modarr"
@@ -10,8 +10,8 @@ publish = false
 [dependencies]
 # Draws without the graphics card: a chat needs little, and that code was over half of the .exe.
 iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "crisp", "tokio", "image-without-codecs", "advanced"] }
-# Emotes are WebP or PNG.
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+# Emotes are WebP, GIF or PNG.
+image = { version = "0.25", default-features = false, features = ["gif", "png", "webp"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

@@ -1,5 +1,6 @@
 //! History, notes and settings in one SQLite file. The tables are the server version's, plus the channel.
-use crate::model::{Action, Chat, Platform, clean};
+use crate::emotes::Emote;
+use crate::model::{Action, Chat, Own, Platform, clean};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
 
@@ -58,6 +59,8 @@ impl Store {
             CREATE INDEX IF NOT EXISTS notes_user ON notes (platform, userId);")?;
         // New in 0.5.0. Older versions read and write the table with or without it.
         if db.prepare("SELECT color FROM messages").is_err() { db.execute_batch("ALTER TABLE messages ADD COLUMN color INTEGER")?; }
+        // New in 0.7.0, in the same way.
+        if db.prepare("SELECT emotes FROM messages").is_err() { db.execute_batch("ALTER TABLE messages ADD COLUMN emotes TEXT")?; }
         db.execute("DELETE FROM messages WHERE ts < ?", [now() - KEEP_DAYS * DAY])?;
         Ok(Self(db))
     }
@@ -71,8 +74,8 @@ impl Store {
 
     /// False when it was already there.
     pub fn add(&self, m: &Chat, channel: &str) -> rusqlite::Result<bool> {
-        self.0.prepare_cached("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
-            .execute(params![m.platform.key(), m.id, m.user_id, m.user_name, serde_json::json!(m.roles).to_string(), m.text, m.ts, m.deleted, channel, m.color.map(|[r, g, b]| u32::from_be_bytes([0, r, g, b]))]).map(|n| n > 0)
+        self.0.prepare_cached("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel, color, emotes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+            .execute(params![m.platform.key(), m.id, m.user_id, m.user_name, serde_json::json!(m.roles).to_string(), m.text, m.ts, m.deleted, channel, m.color.map(|[r, g, b]| u32::from_be_bytes([0, r, g, b])), saved(&m.emotes)]).map(|n| n > 0)
     }
     pub fn recent(&self, room: &Room, limit: u32) -> rusqlite::Result<Vec<Chat>> {
         let mut found = self.chats("SELECT * FROM messages WHERE platform = ? AND channel = ? ORDER BY ts DESC LIMIT ?", params![room.platform.key(), room.channel, limit])?;
@@ -139,15 +142,31 @@ impl Store {
     }
 }
 
+/// Where each emote starts and ends, and its ID. Nothing for the many messages that have none.
+fn saved(emotes: &[Own]) -> Option<String> {
+    (!emotes.is_empty()).then(|| serde_json::json!(emotes.iter().map(|e| (e.at.start, e.at.end, &e.id)).collect::<Vec<_>>()).to_string())
+}
+fn own_emotes(platform: Platform, text: &str, saved: Option<String>) -> Vec<Own> {
+    let all: Vec<(usize, usize, String)> = saved.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut done = 0;
+    all.into_iter().filter_map(|(start, end, id)| {
+        // The file could have been changed by something else, and a wrong place would crash the chat.
+        if start < done || end <= start || text.get(start..end).is_none() { return None; }
+        done = end;
+        Some(Own { at: start..end, emote: Emote::own(platform, &id)?, id })
+    }).collect()
+}
+
 fn chat(r: &Row<'_>) -> rusqlite::Result<Option<Chat>> {
     let Some(platform) = Platform::from_key(&r.get::<_, String>("platform")?) else { return Ok(None) };
+    let text = clean(&r.get::<_, String>("text")?);
     Ok(Some(Chat {
         platform, id: r.get("id")?, user_id: r.get("userId")?,
         // Versions before 0.3.2 saved these as they came.
         user_name: clean(&r.get::<_, String>("userName")?),
         color: r.get::<_, Option<u32>>("color")?.map(|c| { let [_, r, g, b] = c.to_be_bytes(); [r, g, b] }),
         roles: serde_json::from_str(&r.get::<_, String>("roles")?).unwrap_or_default(),
-        text: clean(&r.get::<_, String>("text")?), ts: r.get("ts")?, deleted: r.get("deleted")?,
+        emotes: own_emotes(platform, &text, r.get("emotes")?), text, ts: r.get("ts")?, deleted: r.get("deleted")?,
     }))
 }
 
@@ -157,7 +176,7 @@ mod tests {
     const TW: Platform = Platform::Twitch;
     fn room() -> Room { Room { platform: TW, channel: "host".into() } }
     fn said(id: &str, ts: i64) -> Chat {
-        Chat { platform: TW, id: id.into(), user_id: "5".into(), user_name: "Ann".into(), color: Some([255, 105, 180]), roles: vec!["mod".into()], text: "hi 🔥".into(), ts, deleted: false }
+        Chat { platform: TW, id: id.into(), user_id: "5".into(), user_name: "Ann".into(), color: Some([255, 105, 180]), roles: vec!["mod".into()], text: "hi 🔥".into(), emotes: vec![], ts, deleted: false }
     }
     fn timeout(seconds: u32) -> Action { Action::Timeout { user_id: "5".into(), user_name: "Ann".into(), seconds } }
 
@@ -171,7 +190,7 @@ mod tests {
             assert!(!s.add(&said("new", now()), "host").unwrap(), "the same message twice");
             s.add_note(TW, "5", "keep").unwrap();
             // The server version also saved Kick, which this app does not know.
-            s.0.execute("INSERT INTO messages VALUES ('kick', 'k', '5', 'Ann', '[]', 'hi', ?, 0, 'host', NULL)", [now()]).unwrap();
+            s.0.execute("INSERT INTO messages VALUES ('kick', 'k', '5', 'Ann', '[]', 'hi', ?, 0, 'host', NULL, NULL)", [now()]).unwrap();
         }
         let s = Store::open(&path).unwrap();
         let ids: Vec<_> = s.recent(&room(), 200).unwrap().into_iter().map(|c| c.id).collect();
@@ -182,14 +201,14 @@ mod tests {
         for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
     }
 
-    /// A database from 0.4.1 has no colours. Nothing in it may get lost, and 0.4.1 must still be able to use it.
+    /// A database from 0.4.1 has no colours and no emotes. Nothing in it may get lost, and 0.4.1 must still be able to use it.
     #[test]
     fn an_older_history_opens_with_everything_in_it() {
         let path = std::env::temp_dir().join(format!("modarr-old-{}.db", std::process::id()));
         let add = "INSERT INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel) VALUES ('twitch', ?, '5', 'Ann', '[]', 'hi', ?, 0, 'host')";
         {
             let s = Store::open(&path).unwrap();
-            s.0.execute_batch("ALTER TABLE messages DROP COLUMN color").unwrap();
+            s.0.execute_batch("ALTER TABLE messages DROP COLUMN color; ALTER TABLE messages DROP COLUMN emotes").unwrap();
             s.0.execute(add, params!["old", now() - 2]).unwrap();
             s.set("twitchChannel", "host").unwrap();
             s.add_note(TW, "5", "keep").unwrap();
@@ -203,6 +222,21 @@ mod tests {
             s.0.execute("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel) VALUES ('twitch', 'by-0.4.1', '5', 'Ann', '[]', 'hi', ?, 0, 'host')", [now()]).unwrap();
         }
         for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
+    }
+
+    #[test]
+    fn emotes_are_saved_and_a_damaged_place_is_left_out() {
+        let s = Store::in_memory();
+        let own = |start, end| Own { at: start..end, id: "25".into(), emote: Emote::own(TW, "25").unwrap() };
+        let m = Chat { text: "🔥 Kappa Kappa".into(), emotes: vec![own(5, 10), own(11, 16)], ..said("m", now()) };
+        s.add(&m, "host").unwrap();
+        assert_eq!(s.recent(&room(), 9).unwrap(), [m]);
+        for bad in ["[[1,10,\"25\"]]", "[[5,99,\"25\"]]", "[[10,5,\"25\"]]", "[[5,10,\"../x\"]]", "[[-1,3,\"25\"]]", "what"] {
+            s.0.execute("UPDATE messages SET emotes = ?", [bad]).unwrap();
+            assert_eq!(s.recent(&room(), 9).unwrap()[0].emotes, [], "{bad}");
+        }
+        s.0.execute("UPDATE messages SET emotes = '[[5,10,\"25\"],[8,16,\"25\"]]'", []).unwrap();
+        assert_eq!(s.recent(&room(), 9).unwrap()[0].emotes, [own(5, 10)], "two in the same place");
     }
 
     #[test]

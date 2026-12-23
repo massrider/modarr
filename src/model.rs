@@ -1,4 +1,6 @@
 //! What the platforms and the screens have in common.
+use crate::emotes::Emote;
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Platform { Twitch, YouTube }
@@ -22,9 +24,35 @@ pub struct Chat {
     pub color: Option<[u8; 3]>,
     pub roles: Vec<String>,
     pub text: String,
+    /// The platform's own emotes, in order.
+    pub emotes: Vec<Own>,
     /// Milliseconds since 1970.
     pub ts: i64,
     pub deleted: bool,
+}
+
+/// An emote of Twitch or YouTube itself, and which part of the text it stands for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Own { pub at: Range<usize>, pub id: String, pub emote: Emote }
+
+/// A message that is put together from the pieces a platform sends.
+pub struct Said { platform: Platform, pub text: String, pub emotes: Vec<Own> }
+impl Said {
+    pub fn new(platform: Platform) -> Self { Self { platform, text: String::new(), emotes: Vec::new() } }
+    pub fn text(&mut self, words: &str) {
+        let words = clean(words);
+        let words = if self.text.is_empty() { words.trim_start() } else { &words };
+        let left = LONGEST_TEXT.saturating_sub(self.text.chars().count());
+        self.text.extend(words.chars().take(left));
+    }
+    /// An emote with an odd ID is only its name.
+    pub fn emote(&mut self, name: &str, id: &str) {
+        let start = self.text.len();
+        self.text(name);
+        let at = start..self.text.len();
+        if !at.is_empty() && let Some(emote) = Emote::own(self.platform, id) { self.emotes.push(Own { at, id: id.into(), emote }); }
+    }
+    pub fn end(mut self) -> (String, Vec<Own>) { self.text.truncate(self.text.trim_end().len()); (self.text, self.emotes) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

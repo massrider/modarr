@@ -10,7 +10,7 @@ use iced_test::Simulator;
 use std::{sync::Arc, time::Instant};
 
 fn chat(id: &str, platform: Platform, user: &str, text: &str) -> Chat {
-    Chat { platform, id: id.into(), user_id: format!("id-{user}"), user_name: user.into(), color: None, roles: vec![], text: text.into(), ts: now() - 60_000 + id.bytes().map(i64::from).sum::<i64>(), deleted: false }
+    Chat { platform, id: id.into(), user_id: format!("id-{user}"), user_name: user.into(), color: None, roles: vec![], text: text.into(), emotes: vec![], ts: now() - 60_000 + id.bytes().map(i64::from).sum::<i64>(), deleted: false }
 }
 fn settings() -> iced::Settings { iced::Settings { default_font: REGULAR, fonts: crate::FONTS.map(Into::into).to_vec(), ..iced::Settings::default() } }
 
@@ -505,9 +505,9 @@ fn a_new_list_waits_while_the_chat_holds_still() {
         net(&mut a, Event::Said(chat("h", Platform::Twitch, "new", "so Wide Snow")));
         let _ = a.update(Message::Point(true));
         with_emotes(&mut a);
-        assert_eq!(a.emotes.pieces(Platform::Twitch, "so Wide Snow").len(), 1);
+        assert_eq!(a.emotes.pieces(&chat("x", Platform::Twitch, "u", "so Wide Snow")).len(), 1);
         let _ = a.update(Message::Point(false));
-        assert_eq!(a.emotes.pieces(Platform::Twitch, "so Wide Snow").len(), 2);
+        assert_eq!(a.emotes.pieces(&chat("x", Platform::Twitch, "u", "so Wide Snow")).len(), 2);
         let _ = screen(&a);
     }
 }
@@ -523,7 +523,7 @@ fn emotes_can_stand_still_or_be_words_and_that_is_remembered() {
     }
     let mut a = open();
     with_emotes(&mut a);
-    assert_eq!(a.emotes.pieces(Platform::Twitch, "so Wide").len(), 1);
+    assert_eq!(a.emotes.pieces(&chat("x", Platform::Twitch, "u", "so Wide")).len(), 1);
     for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
 }
 
@@ -540,8 +540,14 @@ async fn look_emotes() {
         net(&mut a, Event::Channel { platform: Platform::Twitch, id: "1".into() });
         let _ = a.update(Message::Emotes(Arrived::List { of: None, list: list.clone() }));
         for (n, (p, user, text)) in [(Platform::Twitch, "pixelmoth", "that jump AngelThump so close"), (Platform::Twitch, "tofu_knight", "PETPET FeelsBirthdayMan SnowTime happy birthday KKona PETPET"), (Platform::YouTube, "سارة", "مرحبا KKona من دبي"),
-            (Platform::Twitch, "gearbox_gail", "KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona"), (Platform::YouTube, "Leo Fontaine", "no emotes here, just words"), (Platform::Twitch, "cheap_viewz_4u", "buy viewers KKona at viewz dot example")].into_iter().enumerate() {
-            net(&mut a, Event::Said(Chat { ts: now() + n as i64, ..chat(&format!("p{n}"), p, user, text) }));
+            (Platform::Twitch, "gearbox_gail", "KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona"), (Platform::YouTube, "Leo Fontaine", "no emotes here, just words"), (Platform::Twitch, "cheap_viewz_4u", "buy viewers KKona at viewz dot example"),
+            (Platform::Twitch, "marrow_dev", "Kappa SnowTime nice one DinoDance DinoDance"), (Platform::YouTube, "Ida Holm", ":face-fuchsia-wide-eyes: did you see that :face-fuchsia-wide-eyes::face-fuchsia-wide-eyes:")].into_iter().enumerate() {
+            // Twitch and YouTube say which words are their own.
+            let mut emotes = Vec::new();
+            for (name, id) in [("Kappa", "25"), ("DinoDance", "emotesv2_dcd06b30a5c24f6eb871e8f5edbd44f7"), (":face-fuchsia-wide-eyes:", "zdcOC1SMmyXJOAddl9DYeEFN9YYcn5mHemJCdRFQMtDuS0V-IyE-5YjNUL1tduX1zs17tQ")] {
+                emotes.extend(text.match_indices(name).filter_map(|(at, _)| Some(crate::model::Own { at: at..at + name.len(), id: id.into(), emote: crate::emotes::Emote::own(p, id)? })));
+            }
+            net(&mut a, Event::Said(Chat { ts: now() + n as i64, emotes, ..chat(&format!("p{n}"), p, user, text) }));
         }
         // The pictures here have twice as many pixels as the window has points.
         a.emotes.rescale(2.0);

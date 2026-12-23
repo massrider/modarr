@@ -2,7 +2,7 @@
 //! no sign-in and every API unit goes to mod actions. YouTube does not document the page
 //! and can change it at any time. Mod actions use the official API.
 use crate::auth::Auth;
-use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, State, clean};
+use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, Said, State, clean};
 use base64::{Engine, engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD}};
 use iced::futures::{SinkExt, channel::mpsc::Sender};
 use reqwest::Method;
@@ -64,6 +64,17 @@ fn words(part: &Value) -> String {
     }).collect()
 }
 
+/// Like `words`, but remembers where the custom emoji are.
+fn read(part: &Value, said: &mut Said) {
+    let Some(runs) = part["runs"].as_array() else { return said.text(&words(part)) };
+    for run in runs {
+        let picture = run.pointer("/emoji/image/thumbnails/0/url").and_then(Value::as_str).filter(|_| run["emoji"]["isCustomEmoji"] == true);
+        let id = picture.and_then(|url| url.strip_prefix(crate::emotes::YOUTUBE_PICTURES)).map(|path| path.split('=').next().unwrap_or(path));
+        let name = words(&json!({ "runs": [run] }));
+        match id { Some(id) => said.emote(&name, id), None => said.text(&name) }
+    }
+}
+
 /// Turns a chat item into a message, or None for notices that nobody wrote.
 fn message(item: &Value) -> Option<Chat> {
     const KINDS: [&str; 6] = ["liveChatTextMessageRenderer", "liveChatPaidMessageRenderer", "liveChatPaidStickerRenderer",
@@ -71,9 +82,13 @@ fn message(item: &Value) -> Option<Chat> {
     let outer = KINDS.iter().find_map(|k| item.get(k))?;
     let user_id = outer["authorExternalChannelId"].as_str()?;
     let inner = outer["header"].get("liveChatSponsorshipsHeaderRenderer").unwrap_or(outer);
-    let text = [&outer["purchaseAmountText"], &inner["primaryText"], &outer["headerPrimaryText"], &outer["headerSubtext"], &outer["message"]]
-        .map(words).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
-    let text = clean(&text).trim().to_owned();
+    let mut said = Said::new(Platform::YouTube);
+    for part in [&outer["purchaseAmountText"], &inner["primaryText"], &outer["headerPrimaryText"], &outer["headerSubtext"], &outer["message"]] {
+        if words(part).is_empty() { continue; }
+        said.text(" ");
+        read(part, &mut said);
+    }
+    let (text, emotes) = said.end();
     if text.is_empty() { return None; }
     let badges: Vec<_> = inner["authorBadges"].as_array().into_iter().flatten().map(|b| &b["liveChatAuthorBadgeRenderer"]).collect();
     let has = |icon: &str| badges.iter().any(|b| b["icon"]["iconType"] == icon);
@@ -81,7 +96,7 @@ fn message(item: &Value) -> Option<Chat> {
     let name = clean(&words(&inner["authorName"]));
     Some(Chat {
         platform: Platform::YouTube, id: api_id(outer["id"].as_str()?), user_id: user_id.into(),
-        user_name: if name.is_empty() { user_id.into() } else { name }, color: None, text, deleted: false,
+        user_name: if name.is_empty() { user_id.into() } else { name }, color: None, text, emotes, deleted: false,
         roles: roles.into_iter().filter(|(on, _)| *on).map(|(_, r)| r.into()).collect(),
         ts: outer["timestampUsec"].as_str()?.parse::<i64>().ok()? / 1000,
     })

@@ -1,8 +1,8 @@
-//! Emotes from 7TV, BTTV and FFZ. They reach a chat as plain words, so each word is looked up in the
-//! lists of the channel. Names and pictures are made by strangers: nothing here trusts them.
+//! Emotes. Twitch and YouTube say where their own ones are. The ones from 7TV, BTTV and FFZ reach a chat
+//! as plain words, so each word is looked up in the lists of the channel. Names and pictures are made by strangers: nothing here trusts them.
 use crate::model::{Chat, Outcome, Failure, Platform};
 use iced::{futures::future::join_all, widget::image::Handle};
-use image::{AnimationDecoder, ImageDecoder, RgbaImage, codecs::{png::PngDecoder, webp::WebPDecoder}};
+use image::{AnimationDecoder, ImageDecoder, RgbaImage, codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder}};
 use reqwest::Client;
 use serde_json::Value;
 use std::{collections::{HashMap, HashSet}, io::Cursor, time::{Duration, Instant}};
@@ -29,6 +29,7 @@ const ASK_AGAIN: Duration = Duration::from_secs(60);
 /// These go on top of the emote before them. BTTV does not say so in its list, so Chatterino has this too.
 const BTTV_OVER: [&str; 8] = ["SoSnowy", "IceCold", "SantaHat", "TopHat", "ReinDeer", "CandyCane", "cvMask", "cvHazmat"];
 pub const SITES: [&str; 3] = ["https://7tv.io", "https://api.betterttv.net", "https://api.frankerfacez.com"];
+pub const YOUTUBE_PICTURES: &str = "https://yt3.ggpht.com/";
 const SERVICES: [&str; 3] = ["7TV", "BTTV", "FFZ"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,19 @@ pub struct Emote {
     pub height: f32,
     /// Drawn on top of the emote before it.
     over: bool,
+}
+impl Emote {
+    /// One of the platform's own. Their real size is not known yet, but they are made to fit in this one.
+    pub fn own(platform: Platform, id: &str) -> Option<Self> {
+        let files = match platform {
+            Platform::Twitch if is_plain(id) => ["1.0", "2.0"].map(|size| format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/{size}")),
+            // YouTube gives no ID to ask with, only the place of the picture. The end asks for a size, and for a PNG.
+            Platform::YouTube if id.len() <= 300 && id.split('/').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) =>
+                [28, 56].map(|size| format!("{YOUTUBE_PICTURES}{id}=w{size}-h{size}-c-k-nd-rp")),
+            _ => return None,
+        };
+        Some(Self { files, width: 28.0, height: 28.0, over: false })
+    }
 }
 type Set = HashMap<String, Emote>;
 
@@ -177,17 +191,26 @@ fn shrink(from: &RgbaImage, width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// Reads a WebP or a PNG, at the size it is shown in.
+/// Reads a WebP, GIF or PNG, at the size it is shown in.
 fn decode(file: &[u8], width: f32, height: f32, scale: f32) -> Option<Picture> {
     let is_ok = |(w, h): (u32, u32)| (1..=LARGEST_SIDE).contains(&w) && (1..=LARGEST_SIDE).contains(&h);
     // The size is checked before anything makes room for the pixels.
+    // Like browsers, which slow down frames that ask for no time at all.
+    let timed = |f: image::Frame| { let (n, d) = f.delay().numer_denom_ms(); let ms = n / d.max(1); (f.into_buffer(), if ms <= 10 { 100 } else { ms }) };
     let frames: Box<dyn Iterator<Item = (RgbaImage, u32)>> = if file.starts_with(b"RIFF") {
         let webp = WebPDecoder::new(Cursor::new(file)).ok()?;
         if !is_ok(webp.dimensions()) { return None; }
         if webp.has_animation() {
-            // Like browsers, which slow down frames that ask for no time at all.
-            Box::new(webp.into_frames().map_while(Result::ok).map(|f| { let ms = f.delay().numer_denom_ms().0; (f.into_buffer(), if ms <= 10 { 100 } else { ms }) }))
+            Box::new(webp.into_frames().map_while(Result::ok).map(timed))
         } else { Box::new(std::iter::once((image::DynamicImage::from_decoder(webp).ok()?.into_rgba8(), 0))) }
+    } else if file.starts_with(b"GIF8") {
+        let mut gif = GifDecoder::new(Cursor::new(file)).ok()?;
+        if !is_ok(gif.dimensions()) { return None; }
+        // Each frame has a size of its own, which can be a lie as well.
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(u64::from(LARGEST_SIDE * LARGEST_SIDE) * 16);
+        gif.set_limits(limits).ok()?;
+        Box::new(gif.into_frames().map_while(Result::ok).map(timed))
     } else {
         let png = PngDecoder::new(Cursor::new(file)).ok()?;
         if !is_ok(png.dimensions()) { return None; }
@@ -311,7 +334,7 @@ impl Emotes {
         self.stale = false;
         if self.motion == Motion::Off { return Vec::new(); }
         let mut used = HashSet::new();
-        let new: Vec<_> = chat.rev().flat_map(|c| c.text.split(' ').filter_map(|word| self.find(c.platform, word)))
+        let new: Vec<_> = chat.rev().flat_map(|c| self.pieces(c)).flat_map(|piece| match piece { Piece::Emotes(pile) => pile, Piece::Text(_) => Vec::new() })
             .filter(|e| used.insert(e.files[0].clone()) && !self.pictures.contains_key(&e.files[0]))
             .map(|e| Wanted { key: e.files[0].clone(), url: e.files[usize::from(self.scale > 1.0)].clone(), width: e.width, height: e.height, scale: self.scale }).collect();
         if self.memory() > MOST_MEMORY / 2 { self.pictures.retain(|key, _| used.contains(key)); }
@@ -321,13 +344,27 @@ impl Emotes {
 
     /// The emotes of the channel go before the ones that work everywhere.
     fn find(&self, p: Platform, word: &str) -> Option<&Emote> {
-        self.slots[p as usize].list.set.get(word).or_else(|| self.slots[2].list.set.get(word)).filter(|e| !matches!(self.pictures.get(&e.files[0]), Some(Shown::Failed)))
+        self.slots[p as usize].list.set.get(word).or_else(|| self.slots[2].list.set.get(word)).filter(|e| self.is_usable(e))
     }
+    fn is_usable(&self, e: &Emote) -> bool { !matches!(self.pictures.get(&e.files[0]), Some(Shown::Failed)) }
     pub fn picture(&self, e: &Emote) -> Option<&Picture> { match self.pictures.get(&e.files[0])? { Shown::Ready(p) => Some(p), _ => None } }
 
-    pub fn pieces<'a>(&'a self, p: Platform, text: &'a str) -> Vec<Piece<'a>> {
-        if self.motion == Motion::Off { return vec![Piece::Text(text)]; }
-        let (mut pieces, mut done, mut at) = (Vec::new(), 0, 0);
+    /// The text of a message, with the emotes in their places.
+    pub fn pieces<'a>(&'a self, c: &'a Chat) -> Vec<Piece<'a>> {
+        if self.motion == Motion::Off { return vec![Piece::Text(&c.text)]; }
+        let (mut pieces, mut done) = (Vec::new(), 0);
+        for own in c.emotes.iter().filter(|own| self.is_usable(&own.emote)) {
+            self.look_up(c.platform, &c.text[done..own.at.start], &mut pieces);
+            pieces.push(Piece::Emotes(vec![&own.emote]));
+            done = own.at.end;
+        }
+        self.look_up(c.platform, &c.text[done..], &mut pieces);
+        pieces
+    }
+
+    /// Finds the emotes that are plain words.
+    fn look_up<'a>(&'a self, p: Platform, text: &'a str, pieces: &mut Vec<Piece<'a>>) {
+        let (mut done, mut at) = (0, 0);
         for word in text.split(' ') {
             let (start, end) = (at, at + word.len());
             at = end + 1;
@@ -341,7 +378,6 @@ impl Emotes {
             done = end;
         }
         if done < text.len() { pieces.push(Piece::Text(&text[done..])); }
-        pieces
     }
 
     /// The services that did not answer.
@@ -354,6 +390,7 @@ impl Emotes {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::model::Said;
     use image::{ImageEncoder, Rgba, codecs::png::PngEncoder};
     use serde_json::json;
 
@@ -381,6 +418,8 @@ pub mod tests {
         e.arrive(Arrived::List { of: None, list: listed(&seven_list(everywhere)) }, false);
         e
     }
+    fn chat(platform: Platform, text: &str) -> Chat { Chat { platform, id: "1".into(), user_id: "1".into(), user_name: "a".into(), color: None, roles: vec![], text: text.into(), emotes: vec![], ts: 0, deleted: false } }
+    fn seen(e: &Emotes, platform: Platform, text: &str) -> Vec<String> { show(&e.pieces(&chat(platform, text))) }
     fn show(pieces: &[Piece]) -> Vec<String> {
         pieces.iter().map(|p| match p { Piece::Text(t) => format!("{t:?}"), Piece::Emotes(pile) => pile.iter().map(|e| e.files[0].split('/').nth(4).unwrap()).collect::<Vec<_>>().join("+") }).collect()
     }
@@ -393,8 +432,54 @@ pub mod tests {
             ("wide Wide! xWide", vec!["\"wide Wide! xWide\""]), ("", vec![]), ("  Wide  ", vec!["\"  \"", "idWide", "\"  \""]),
             ("Wide Snow Snow ok", vec!["idWide+idSnow+idSnow", "\" ok\""]), ("Snow", vec!["idSnow"]), ("Wide, Snow", vec!["\"Wide, \"", "idSnow"]), ("Wide a Snow", vec!["idWide", "\" a \"", "idSnow"]),
             ("مرحبا Wide دبي", vec!["\"مرحبا \"", "idWide", "\" دبي\""]),
-        ] { assert_eq!(show(&e.pieces(Platform::Twitch, text)), expected, "{text}"); }
-        assert_eq!(show(&e.pieces(Platform::YouTube, "Wide Kappa")), ["\"Wide \"", "idKappa"], "a channel's emotes are its own");
+        ] { assert_eq!(seen(&e, Platform::Twitch, text), expected, "{text}"); }
+        assert_eq!(seen(&e, Platform::YouTube, "Wide Kappa"), ["\"Wide \"", "idKappa"], "a channel's emotes are its own");
+    }
+
+    #[test]
+    fn the_platforms_own_emotes_are_where_they_say() {
+        let mut e = emotes(&[("Wide", 96, false), ("Snow", 32, true)], &[]);
+        let mut said = Said::new(Platform::Twitch);
+        for (words, id) in [("  hi ", ""), ("Kappa", "25"), (" Snow Wide ", ""), ("Odd", "../x"), (" ", ""), ("LUL", "emotesv2_a1"), ("  ", "")] { if id.is_empty() { said.text(words) } else { said.emote(words, id) } }
+        let (text, own) = said.end();
+        assert_eq!(text, "hi Kappa Snow Wide Odd LUL");
+        let c = Chat { emotes: own, ..chat(Platform::Twitch, &text) };
+        let part = |e: &Emotes| e.pieces(&c).iter().map(|p| match p { Piece::Text(t) => format!("{t:?}"), Piece::Emotes(pile) => pile.iter().map(|e| e.files[0].rsplit('/').nth(if e.files[0].contains("jtvnw") { 3 } else { 1 }).unwrap()).collect::<Vec<_>>().join("+") }).collect::<Vec<_>>();
+        assert_eq!(part(&e), ["\"hi \"", "25+idSnow", "\" \"", "idWide", "\" Odd \"", "emotesv2_a1"]);
+        assert_eq!(e.wanted([c.clone()].iter()).len(), 4);
+        e.arrive(Arrived::Picture { key: c.emotes[0].emote.files[0].clone(), scale: 1.0, picture: None }, false);
+        assert_eq!(part(&e)[..2], ["\"hi Kappa \"", "idSnow"].map(String::from), "without its picture it is a word again");
+        e.motion = Motion::Off;
+        assert_eq!(part(&e), ["\"hi Kappa Snow Wide Odd LUL\""]);
+    }
+
+    #[test]
+    fn only_plain_ids_become_addresses() {
+        let file = |p, id| Emote::own(p, id).map(|e| e.files[1].clone());
+        assert_eq!(file(Platform::Twitch, "25").as_deref(), Some("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"));
+        assert_eq!(file(Platform::YouTube, "ytc/a-B_9").as_deref(), Some("https://yt3.ggpht.com/ytc/a-B_9=w56-h56-c-k-nd-rp"));
+        for bad in ["", "a b", "../x", "a?b", "a#b", "a%2e", "é", "a/../b", "a//b", "/a", "a/", "a@evil.example", "a\\b"] { for p in [Platform::Twitch, Platform::YouTube] { assert_eq!(file(p, bad), None, "{bad}"); } }
+        assert_eq!((file(Platform::Twitch, "a/b"), file(Platform::YouTube, &"a".repeat(301))), (None, None));
+    }
+
+    #[test]
+    fn gifs_are_read_and_a_frame_that_is_too_large_is_refused() {
+        let mut file = Vec::new();
+        {
+            let mut to = image::codecs::gif::GifEncoder::new(&mut file);
+            to.encode_frames([[255, 0, 0, 255], [0, 0, 255, 255]].map(|c| image::Frame::from_parts(solid(24, 18, c), 0, 0, image::Delay::from_numer_denom_ms(120, 1)))).unwrap();
+        }
+        let p = decode(&file, 28.0, 28.0, 1.0).unwrap();
+        assert_eq!((p.frames.len(), p.length(), p.width, p.height), (2, 240, 24.0, 18.0), "not stretched and not enlarged");
+        assert_eq!((&pixels(p.at(0).0).2[..4], &pixels(p.at(120).0).2[..4]), (&[255, 0, 0, 255][..], &[0, 0, 255, 255][..]));
+        assert!(decode(&file[..30], 28.0, 28.0, 1.0).is_none());
+        // The size of the whole picture, and then of the first frame alone.
+        let mut large = file.clone();
+        large[6..10].copy_from_slice(&[0xff; 4]);
+        assert!(decode(&large, 28.0, 28.0, 1.0).is_none());
+        let start = file.windows(10).position(|w| w == [0x2c, 0, 0, 0, 0, 24, 0, 18, 0, w[9]]).unwrap();
+        file[start + 5..start + 9].copy_from_slice(&[0xff; 4]);
+        assert!(decode(&file, 28.0, 28.0, 1.0).is_none());
     }
 
     #[test]
@@ -456,7 +541,7 @@ pub mod tests {
     #[test]
     fn each_picture_is_asked_for_once_and_a_missing_one_goes_back_to_its_word() {
         let mut e = emotes(&[("Wide", 96, false)], &[]);
-        let chat = [Chat { platform: Platform::Twitch, id: "1".into(), user_id: "1".into(), user_name: "a".into(), color: None, roles: vec![], text: "Wide Wide".into(), ts: 0, deleted: false }];
+        let chat = [chat(Platform::Twitch, "Wide Wide")];
         let wanted = e.wanted(chat.iter());
         assert_eq!(wanted.iter().map(|w| (w.url.as_str(), w.width)).collect::<Vec<_>>(), [("https://cdn.7tv.app/emote/idWide/1x.webp", 96.0)]);
         assert!(e.wanted(chat.iter()).is_empty());
@@ -465,9 +550,9 @@ pub mod tests {
         assert_eq!(order.wanted(said.iter()).iter().map(|w| &w.key[..33]).collect::<Vec<_>>(), ["https://cdn.7tv.app/emote/idNew/1x", "https://cdn.7tv.app/emote/idOld/1x"].map(|k| &k[..33]), "the newest message first");
         let key = wanted[0].key.clone();
         e.arrive(Arrived::Picture { key: key.clone(), scale: 1.0, picture: None }, true);
-        assert_eq!(show(&e.pieces(Platform::Twitch, "Wide")), ["idWide"], "not while the rows hold still");
+        assert_eq!(seen(&e, Platform::Twitch, "Wide"), ["idWide"], "not while the rows hold still");
         e.catch_up();
-        assert_eq!(show(&e.pieces(Platform::Twitch, "Wide")), ["\"Wide\""]);
+        assert_eq!(seen(&e, Platform::Twitch, "Wide"), ["\"Wide\""]);
         // A sharper screen needs other pictures, and one for the old screen comes too late.
         e.rescale(2.0);
         assert_eq!(e.wanted(chat.iter())[0].url, "https://cdn.7tv.app/emote/idWide/2x.webp");
@@ -490,19 +575,36 @@ pub mod tests {
         assert!(e.slots[0].next.unwrap() > soon);
         e.arrive(Arrived::List { of: twitch, list: Loaded { trouble: vec!["7TV"], ..Loaded::default() } }, false);
         assert!(e.slots[0].next.unwrap() <= soon + Duration::from_secs(1) && e.due().is_empty());
-        assert_eq!((e.trouble(), show(&e.pieces(Platform::Twitch, "Wide"))), (vec!["7TV"], vec!["idWide".into()]), "what was known stays");
+        assert_eq!((e.trouble(), seen(&e, Platform::Twitch, "Wide")), (vec!["7TV"], vec!["idWide".into()]), "what was known stays");
     }
 
     #[test]
     fn memory_is_limited() {
         let names: Vec<String> = (0..4000).map(|n| format!("e{n}")).collect();
         let mut e = emotes(&names.iter().map(|n| (n.as_str(), 128, false)).collect::<Vec<_>>(), &[]);
-        let chat = [Chat { platform: Platform::Twitch, id: "1".into(), user_id: "1".into(), user_name: "a".into(), color: None, roles: vec![], text: names.join(" "), ts: 0, deleted: false }];
+        let chat = [chat(Platform::Twitch, &names.join(" "))];
         for w in e.wanted(chat.iter()) { e.arrive(Arrived::Picture { key: w.key, scale: 1.0, picture: Some(moving(128.0, 32.0)) }, false); }
         let still = e.pictures.values().filter(|p| matches!(p, Shown::Ready(p) if !p.is_moving())).count();
         assert!(still > 0 && e.memory() <= MOST_MEMORY + 4000 * 128 * 32 * 4, "{still} stand still, {} bytes", e.memory());
         assert!(e.wanted([].iter()).is_empty());
         assert_eq!(e.memory(), 0, "what is no longer on screen goes");
+    }
+
+    /// One of each kind: an old one, a smaller one, one that moves, and one of the faces that work in every YouTube chat.
+    #[tokio::test]
+    #[ignore = "uses the internet"]
+    async fn real_own_emotes() {
+        let http = crate::auth::client();
+        let of = |p, id: &str| Emote::own(p, id).unwrap();
+        for (e, moves) in [(of(Platform::Twitch, "25"), false), (of(Platform::Twitch, "1"), false), (of(Platform::Twitch, "emotesv2_dcd06b30a5c24f6eb871e8f5edbd44f7"), true),
+            (of(Platform::YouTube, "zdcOC1SMmyXJOAddl9DYeEFN9YYcn5mHemJCdRFQMtDuS0V-IyE-5YjNUL1tduX1zs17tQ"), false)] {
+            for (scale, url) in [1.0, 2.0].into_iter().zip(&e.files) {
+                let wanted = Wanted { key: url.clone(), url: url.clone(), width: e.width, height: e.height, scale };
+                let Arrived::Picture { picture: Some(p), .. } = fetch(http.clone(), wanted).await else { panic!("no picture at {url}") };
+                println!("{}x{}, {} frames, {} bytes: {url}", p.width, p.height, p.frames.len(), p.bytes);
+                assert!(p.is_moving() == moves && p.width <= 28.0 && p.height <= 28.0 && p.width.max(p.height) >= 24.0);
+            }
+        }
     }
 
     /// Reads the real lists and one picture of each kind.

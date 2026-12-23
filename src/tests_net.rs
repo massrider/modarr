@@ -1,6 +1,7 @@
 //! Tests for everything that talks to YouTube and Twitch, against a fake server on this machine.
 use crate::auth::{Auth, MemoryVault, Tokens, Vault};
-use crate::model::{Action, Chat, Event, Platform, State};
+use crate::emotes::Emote;
+use crate::model::{Action, Chat, Event, Own, Platform, State};
 use crate::signin;
 use crate::twitch::Twitch;
 use crate::update;
@@ -63,6 +64,7 @@ fn signed_in(platform: Platform, token_url: &str) -> Arc<Auth> {
 async fn any(events: &mut mpsc::Receiver<Event>) -> Event { timeout(Duration::from_secs(8), events.next()).await.expect("an event in time").expect("still running") }
 /// Leaves out the channel's ID, which has tests of its own.
 async fn next(events: &mut mpsc::Receiver<Event>) -> Event { loop { let event = any(events).await; if !matches!(event, Event::Channel { .. }) { return event; } } }
+fn own(p: Platform, at: std::ops::Range<usize>, id: &str) -> Own { Own { at, id: id.into(), emote: Emote::own(p, id).unwrap() } }
 fn person() -> (String, String) { ("UC1".into(), "Ann".into()) }
 
 // ---- YouTube ----
@@ -76,7 +78,8 @@ fn said(id: &str) -> Value {
     json!({ "addChatItemAction": { "item": { "liveChatTextMessageRenderer": {
         "id": id, "timestampUsec": "1798000000500999", "authorExternalChannelId": "UC1", "authorName": { "simpleText": "@ann" },
         "authorBadges": [{ "liveChatAuthorBadgeRenderer": { "icon": { "iconType": "MODERATOR" } } }, { "liveChatAuthorBadgeRenderer": { "customThumbnail": {} } }],
-        "message": { "runs": [{ "text": "hello " }, { "emoji": { "emojiId": "🔥" } }, { "emoji": { "emojiId": "UC/x", "isCustomEmoji": true, "shortcuts": [":wave:"] } }, { "text": " " }] } } } } })
+        "message": { "runs": [{ "text": "hello " }, { "emoji": { "emojiId": "🔥" } }, { "emoji": { "emojiId": "UC/x", "isCustomEmoji": true, "shortcuts": [":wave:"], "image": { "thumbnails": [{ "url": "https://yt3.ggpht.com/wave_1=w24-h24-c-k-nd" }] } } },
+            { "emoji": { "emojiId": "UC/y", "isCustomEmoji": true, "shortcuts": [":odd:"], "image": { "thumbnails": [{ "url": "https://evil.example/x=w24" }] } } }, { "text": " " }] } } } } })
 }
 fn chat_page(views: &[&str]) -> String {
     let items: Vec<_> = views.iter().map(|v| json!({ "continuation": { "reloadContinuationData": { "continuation": v } } })).collect();
@@ -114,7 +117,7 @@ async fn youtube_reads_every_message_and_spends_units_only_on_actions() {
     let job = tokio::spawn(yt.clone().watch(tx));
     assert_eq!(next(&mut events).await, Event::Spent(1));
     let message = Chat { platform: Platform::YouTube, id: id.clone(), user_id: "UC1".into(), user_name: "@ann".into(), color: None, roles: vec!["mod".into(), "member".into()],
-        text: "hello 🔥:wave:".into(), ts: 1_798_000_000_500, deleted: false };
+        text: "hello 🔥:wave::odd:".into(), emotes: vec![own(Platform::YouTube, 10..16, "wave_1")], ts: 1_798_000_000_500, deleted: false };
     assert_eq!(next(&mut events).await, Event::Said(message.clone()));
     assert_eq!(next(&mut events).await, Event::Status { platform: Platform::YouTube, state: State::Live, detail: "Stream".into() });
     // "Top chat" hides messages, so the full view must be the one that is read, and without the sign-in.
@@ -232,7 +235,7 @@ async fn tell(socket: &mut Server, kind: &str, payload: Value, about: &str) {
     socket.send(Frame::Text(text.into())).await.unwrap();
 }
 async fn chat(socket: &mut Server, id: &str) {
-    tell(socket, "notification", json!({ "event": { "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "color": "#1E90FF", "message": { "text": "hi" },
+    tell(socket, "notification", json!({ "event": { "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "color": "#1E90FF", "message": { "text": "hi Kappa ok", "fragments": [{ "type": "text", "text": "hi ", "emote": null }, { "type": "emote", "text": "Kappa", "emote": { "id": "25", "format": ["static"] } }, { "type": "text", "text": " ok", "emote": null }] },
         "badges": [{ "set_id": "moderator" }, { "set_id": "lead_moderator" }] } }), "channel.chat.message").await;
 }
 fn id_of(event: Event) -> String { match event { Event::Said(c) => c.id, other => panic!("expected a message, got {other:?}") } }
@@ -250,6 +253,8 @@ async fn twitch_reads_chat_and_sends_correct_requests() {
     chat(&mut socket, "m1").await;
     let Event::Said(message) = next(&mut events).await else { panic!() };
     assert_eq!((&*message.id, message.color, message.roles.clone(), message.ts), ("m1", Some([0x1e, 0x90, 0xff]), vec!["mod".to_owned()], 1_797_933_600_123));
+
+    assert_eq!((&*message.text, &message.emotes[..]), ("hi Kappa ok", &[own(Platform::Twitch, 3..8, "25")][..]));
 
     tw.act(&Action::Delete { message }).await.unwrap();
     let delete = &fake.all("DELETE /moderation/chat")[0];
@@ -548,13 +553,13 @@ async fn real_youtube() {
     let yt = Arc::new(YouTube::new(source(&channel).unwrap(), auth));
     let (tx, mut events) = mpsc::channel(500);
     let job = tokio::spawn(yt.watch(tx));
-    let (mut said, mut odd) = (0, 0);
+    let (mut said, mut odd, mut emotes) = (0, 0, 0);
     let _ = timeout(Duration::from_secs(12), async { while let Some(event) = events.next().await { match event {
-        Event::Said(c) => { said += 1; odd += usize::from(!(c.id.starts_with("LCC.") && c.id.len() == 44)); }
+        Event::Said(c) => { said += 1; odd += usize::from(!(c.id.starts_with("LCC.") && c.id.len() == 44)); emotes += c.emotes.len(); }
         Event::Status { state, detail, .. } => println!("{state:?} {detail}"),
         _ => {}
     } } }).await;
-    println!("{said} messages, {odd} with an unexpected ID");
+    println!("{said} messages with {emotes} custom emoji, {odd} with an unexpected ID");
     job.abort();
 }
 

@@ -1,6 +1,6 @@
 //! Twitch: chat over EventSub, mod actions over Helix.
 use crate::auth::{Auth, answer};
-use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, State, clean};
+use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, Said, State, clean};
 use iced::futures::{SinkExt, StreamExt, channel::mpsc::Sender, future::try_join_all};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -196,11 +196,19 @@ fn event(json: &Value) -> Option<Event> {
                 };
                 if !roles.iter().any(|r| r == role) { roles.push(role.into()); }
             }
+            let message = &event["message"];
+            let mut said = Said::new(platform);
+            for part in message["fragments"].as_array().into_iter().flatten() {
+                let words = part["text"].as_str().unwrap_or_default();
+                match part["emote"]["id"].as_str() { Some(id) => said.emote(words, id), None => said.text(words) }
+            }
+            if said.text.is_empty() { said.text(message["text"].as_str()?); }
+            let (words, emotes) = said.end();
             let at = chrono::DateTime::parse_from_rfc3339(json["metadata"]["message_timestamp"].as_str()?).ok()?;
             Event::Said(Chat {
                 platform, id: text("message_id")?, user_id: text("chatter_user_id")?, user_name: clean(&text("chatter_user_name")?),
                 color: event["color"].as_str().and_then(color),
-                roles, text: clean(event["message"]["text"].as_str()?), ts: at.timestamp_millis(), deleted: false,
+                roles, text: words, emotes, ts: at.timestamp_millis(), deleted: false,
             })
         }
         "channel.chat.message_delete" => Event::Deleted { platform, id: text("message_id")? },

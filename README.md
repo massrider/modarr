@@ -41,7 +41,7 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 - Chat holds still while you point at it, so you always click the right message
 - Send a message to one chat or both
 - Find messages by name or text
-- 7TV, BTTV and FFZ emotes, moving, still or off
+- Emotes from Twitch, YouTube, 7TV, BTTV and FFZ, moving, still or off
 - Two themes: Minimal, which is just the chat, and Classic, with larger text and a panel beside it
 - Small window that can stay on top of your game
 - One-click updates, installed only if they are signed by Modarr's maker
@@ -86,8 +86,8 @@ Read the code. These are the only places Modarr connects to:
 
 | Where | Why | File |
 |---|---|---|
-| Twitch | Sign-in, chat, mod actions | [`twitch.rs`](src/twitch.rs), [`signin.rs`](src/signin.rs) |
-| YouTube and Google | Sign-in, chat, mod actions | [`youtube.rs`](src/youtube.rs), [`signin.rs`](src/signin.rs) |
+| Twitch | Sign-in, chat, mod actions, pictures of its emotes | [`twitch.rs`](src/twitch.rs), [`signin.rs`](src/signin.rs), [`emotes.rs`](src/emotes.rs) |
+| YouTube and Google | Sign-in, chat, mod actions, pictures of its emoji | [`youtube.rs`](src/youtube.rs), [`signin.rs`](src/signin.rs), [`emotes.rs`](src/emotes.rs) |
 | 7TV, BTTV and FrankerFaceZ | Emotes. They see your IP address and the ID of the channel, but no names and no messages. Turn emotes **Off** in Settings and Modarr never contacts them. | [`emotes.rs`](src/emotes.rs) |
 | GitHub | Looking for and downloading updates | [`update.rs`](src/update.rs) |
 

@@ -128,7 +128,7 @@ fn words<'a>(app: &'a App, c: &'a Chat, name: Color, with_time: bool) -> El<'a> 
 /// What someone said, with its emotes, after `spans`.
 pub fn said<'a>(app: &'a App, c: &'a Chat, mut spans: Vec<Span<'a>>, size: f32) -> El<'a> {
     let mut piles = Vec::new();
-    for piece in app.emotes.pieces(c.platform, &c.text) {
+    for piece in app.emotes.pieces(c) {
         let words = match piece {
             Piece::Text(text) => span(text).strikethrough(c.deleted),
             Piece::Emotes(pile) => {
@@ -293,7 +293,7 @@ fn settings(app: &App) -> El<'_> {
     let theme = choice("Theme", what.into(), MUTED, Look::ALL.map(|l| (l.name(), app.look == l, Message::Look(l))));
     let silent = app.emotes.trouble();
     let (what, tone) = if app.emotes.motion == Motion::Off { ("They show as plain words.".into(), MUTED) }
-        else if silent.is_empty() { ("7TV, BTTV and FFZ. They are asked for the emotes of your channel.".into(), MUTED) }
+        else if silent.is_empty() { ("From Twitch, YouTube, 7TV, BTTV and FFZ. The last three are asked for the emotes of your channel.".into(), MUTED) }
         else { (format!("No answer from {}. Those emotes show as plain words. Modarr will ask again soon.", silent.join(" and ")), NOTICE) };
     let emotes = choice("Emotes", what, tone, Motion::ALL.map(|m| (m.name(), app.emotes.motion == m, Message::Motion(m))));
     let done = button(text(if first { "Open chat" } else { "Done" }).font(BOLD)).padding([12, 24]).style(primary).on_press(Message::Open(Screen::Chat));
