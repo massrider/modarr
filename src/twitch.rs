@@ -4,7 +4,7 @@ use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, Said, State,
 use iced::futures::{SinkExt, StreamExt, channel::mpsc::Sender, future::try_join_all};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 use tokio::{net::TcpStream, sync::OnceCell, time::timeout};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as Frame};
 
@@ -44,70 +44,11 @@ impl Twitch {
         self.auth.tokens().await.map(|t| t.account_id).ok_or_else(|| Failure { status: Some(401), message: "Sign in to Twitch first.".into(), unsure: false })
     }
 
-    /// Watches until it is dropped, or until Twitch says no for good.
-    pub async fn watch(self: Arc<Self>, mut out: Sender<Event>) {
-        let mut tries = 0;
-        loop {
-            let failure = self.session(&mut out, &mut tries).await;
-            let is_final = failure.is_final();
-            let (state, detail) = if is_final { (State::Problem, failure.message) }
-                else { (State::Connecting, format!("{failure} Reconnecting; messages sent meanwhile will be missing.")) };
-            if out.send(Event::Status { platform: Platform::Twitch, state, detail }).await.is_err() || is_final { return; }
-            tokio::time::sleep(Duration::from_secs(1 << tries.min(5)).min(LONGEST_RETRY)).await;
-            tries += 1;
-        }
-    }
-
-    /// One connection, from hello to whatever ended it.
-    async fn session(&self, out: &mut Sender<Event>, tries: &mut u32) -> Failure {
-        match self.run(out, tries).await { Ok(never) => match never {}, Err(failure) => failure }
-    }
-    async fn run(&self, out: &mut Sender<Event>, tries: &mut u32) -> Outcome<std::convert::Infallible> {
-        let _ = out.send(Event::Channel { platform: Platform::Twitch, id: self.broadcaster().await?.into() }).await;
-        let (mut socket, session, mut silence) = hello(&self.socket).await?;
-        self.subscribe(&session).await?;
-        *tries = 0;
-        let mut is_live = None;
-        // The first tick comes at once.
-        let mut look = tokio::time::interval(self.look_every);
-        let mut check = tokio::time::interval(CHECK_EVERY);
-        check.tick().await;
-        loop {
-            let json = tokio::select! {
-                biased;
-                _ = look.tick() => {
-                    // A failed look changes nothing: the chat itself is fine.
-                    let now = self.is_live().await.ok().or(is_live).unwrap_or(false);
-                    if is_live != Some(now) {
-                        is_live = Some(now);
-                        let state = if now { State::Live } else { State::Offline };
-                        let _ = out.send(Event::Status { platform: Platform::Twitch, state, detail: format!("#{}", self.channel) }).await;
-                    }
-                    continue;
-                }
-                json = next(&mut socket, silence) => json?,
-                _ = check.tick() => { self.check().await?; continue; }
-            };
-            match json["metadata"]["message_type"].as_str() {
-                Some("notification") => if let Some(event) = event(&json) { let _ = out.send(event).await; },
-                Some("session_reconnect") => {
-                    // Twitch keeps sending on the old connection until the new one says hello, and the
-                    // subscriptions move over by themselves. What is left on the old one is read last.
-                    let url = json["payload"]["session"]["reconnect_url"].as_str().unwrap_or(&self.socket);
-                    let (new, _, wait) = hello(url).await?;
-                    let mut old = std::mem::replace(&mut socket, new);
-                    silence = wait;
-                    while let Ok(json) = next(&mut old, Duration::from_millis(200)).await {
-                        if let Some(event) = event(&json) { let _ = out.send(event).await; }
-                    }
-                }
-                Some("revocation") => {
-                    let why = json["payload"]["subscription"]["status"].as_str().unwrap_or("no reason given").replace('_', " ");
-                    return Err(Failure { status: Some(403), message: format!("Twitch stopped sending chat: {why}."), unsure: false });
-                }
-                _ => {}
-            }
-        }
+    /// Watches this one channel. The same as `watch_all` with only it.
+    pub async fn watch(self: Arc<Self>, out: Sender<Event>) {
+        let (tagged, mut from) = iced::futures::channel::mpsc::channel(200);
+        let forward = async move { let mut out = out; while let Some((_, event)) = from.next().await { if out.send(event).await.is_err() { return; } } };
+        tokio::join!(watch_all(vec![self], tagged), forward);
     }
 
     async fn subscribe(&self, session: &str) -> Outcome<()> {
@@ -115,12 +56,6 @@ impl Twitch {
         let bodies = EVENTS.map(|kind| json!({ "type": kind, "version": "1", "condition": { "broadcaster_user_id": host, "user_id": me },
             "transport": { "method": "websocket", "session_id": session } }));
         try_join_all(bodies.iter().map(|body| self.auth.call(Method::POST, &url, &[], Some(body)))).await.map(drop)
-    }
-
-    /// Whether the stream is on. Being connected to the chat says nothing about that.
-    async fn is_live(&self) -> Outcome<bool> {
-        let json = self.auth.call(Method::GET, &format!("{}/streams", self.helix), &[("user_id", self.broadcaster().await?)], None).await?;
-        Ok(json["data"][0]["type"] == "live")
     }
 
     async fn check(&self) -> Outcome<()> {
@@ -151,6 +86,117 @@ impl Twitch {
         if json["data"][0]["is_sent"] == true { return Ok(()); }
         Err(Failure::new(format!("Twitch dropped the message: {}", json["data"][0]["drop_reason"]["message"].as_str().unwrap_or("no reason given"))))
     }
+}
+
+/// Watches several channels on one connection, since Twitch allows only 3 per sign-in. Each event comes
+/// with the name of its channel. A channel that Twitch refuses for good drops out alone; the rest go on.
+pub async fn watch_all(channels: Vec<Arc<Twitch>>, mut out: Sender<(String, Event)>) {
+    let mut gone = HashSet::new();
+    let mut tries = 0;
+    loop {
+        let failure = match run(&channels, &mut gone, &mut out, &mut tries).await { Ok(never) => match never {}, Err(failure) => failure };
+        let is_final = failure.is_final();
+        let (state, detail) = if is_final { (State::Problem, failure.message) }
+            else { (State::Connecting, format!("{failure} Reconnecting; messages sent meanwhile will be missing.")) };
+        for c in channels.iter().filter(|c| !gone.contains(&c.channel)) {
+            if out.send((c.channel.clone(), Event::Status { platform: Platform::Twitch, state, detail: detail.clone() })).await.is_err() { return; }
+        }
+        if is_final || channels.iter().all(|c| gone.contains(&c.channel)) { return; }
+        tokio::time::sleep(Duration::from_secs(1 << tries.min(5)).min(LONGEST_RETRY)).await;
+        tries += 1;
+    }
+}
+
+/// Takes a channel out for good, and says why.
+async fn drop_out(c: &Twitch, failure: Failure, gone: &mut HashSet<String>, out: &mut Sender<(String, Event)>) {
+    gone.insert(c.channel.clone());
+    let _ = out.send((c.channel.clone(), Event::Status { platform: Platform::Twitch, state: State::Problem, detail: failure.message })).await;
+}
+/// Refused for this channel alone. A sign-in that is no good is everyone's problem.
+fn only_this(failure: &Failure) -> bool { failure.is_final() && failure.status != Some(401) }
+
+/// One connection, from hello to whatever ended it.
+async fn run(channels: &[Arc<Twitch>], gone: &mut HashSet<String>, out: &mut Sender<(String, Event)>, tries: &mut u32) -> Outcome<std::convert::Infallible> {
+    let first = channels.first().ok_or_else(|| Failure::new("No Twitch channel."))?;
+    // By Twitch's own ID, which is what its events name.
+    let mut by_id: HashMap<String, Arc<Twitch>> = HashMap::new();
+    let open: Vec<_> = channels.iter().filter(|c| !gone.contains(&c.channel)).cloned().collect();
+    for c in &open {
+        match c.broadcaster().await {
+            Ok(id) => { by_id.insert(id.into(), c.clone()); }
+            Err(failure) if only_this(&failure) => drop_out(c, failure, gone, out).await,
+            Err(failure) => return Err(failure),
+        }
+    }
+    for (id, c) in &by_id { let _ = out.send((c.channel.clone(), Event::Channel { platform: Platform::Twitch, id: id.clone() })).await; }
+    if by_id.is_empty() { return Err(Failure { status: Some(404), message: String::new(), unsure: false }); }
+    let (mut socket, session, mut silence) = hello(&first.socket).await?;
+    for (id, c) in by_id.clone() {
+        match c.subscribe(&session).await {
+            Ok(()) => {}
+            Err(failure) if only_this(&failure) => { by_id.remove(&id); drop_out(&c, failure, gone, out).await; }
+            Err(failure) => return Err(failure),
+        }
+    }
+    if by_id.is_empty() { return Err(Failure { status: Some(404), message: String::new(), unsure: false }); }
+    *tries = 0;
+    let mut live: HashMap<String, bool> = HashMap::new();
+    // The first tick comes at once.
+    let mut look = tokio::time::interval(first.look_every);
+    let mut check = tokio::time::interval(CHECK_EVERY);
+    check.tick().await;
+    loop {
+        let json = tokio::select! {
+            biased;
+            _ = look.tick() => {
+                // A failed look changes nothing: the chat itself is fine.
+                let Ok(on) = is_live(first, by_id.keys()).await else { continue };
+                for (id, c) in &by_id {
+                    let now = on.contains(id);
+                    if live.insert(id.clone(), now) != Some(now) {
+                        let state = if now { State::Live } else { State::Offline };
+                        let _ = out.send((c.channel.clone(), Event::Status { platform: Platform::Twitch, state, detail: format!("#{}", c.channel) })).await;
+                    }
+                }
+                continue;
+            }
+            json = next(&mut socket, silence) => json?,
+            _ = check.tick() => { first.check().await?; continue; }
+        };
+        match json["metadata"]["message_type"].as_str() {
+            Some("notification") => send(&by_id, &json, out).await,
+            Some("session_reconnect") => {
+                // Twitch keeps sending on the old connection until the new one says hello, and the
+                // subscriptions move over by themselves. What is left on the old one is read last.
+                let url = json["payload"]["session"]["reconnect_url"].as_str().unwrap_or(&first.socket);
+                let (new, _, wait) = hello(url).await?;
+                let mut old = std::mem::replace(&mut socket, new);
+                silence = wait;
+                while let Ok(json) = next(&mut old, Duration::from_millis(200)).await { send(&by_id, &json, out).await; }
+            }
+            Some("revocation") => {
+                let why = json["payload"]["subscription"]["status"].as_str().unwrap_or("no reason given").replace('_', " ");
+                let failure = Failure { status: Some(403), message: format!("Twitch stopped sending chat: {why}."), unsure: false };
+                let id = json.pointer("/payload/subscription/condition/broadcaster_user_id").and_then(Value::as_str).unwrap_or_default();
+                if let Some(c) = by_id.remove(id) { drop_out(&c, failure.clone(), gone, out).await; }
+                if by_id.is_empty() { return Err(failure); }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Passes a chat event on to the channel it belongs to. Events for no channel of ours are dropped.
+async fn send(by_id: &HashMap<String, Arc<Twitch>>, json: &Value, out: &mut Sender<(String, Event)>) {
+    let Some(c) = json.pointer("/payload/event/broadcaster_user_id").and_then(Value::as_str).and_then(|id| by_id.get(id)) else { return };
+    if let Some(event) = event(json) { let _ = out.send((c.channel.clone(), event)).await; }
+}
+
+/// Which of the channels are streaming. Being connected to a chat says nothing about that.
+async fn is_live(first: &Twitch, ids: impl Iterator<Item = &String>) -> Outcome<HashSet<String>> {
+    let query: Vec<(&str, &str)> = ids.map(|id| ("user_id", id.as_str())).collect();
+    let json = first.auth.call(Method::GET, &format!("{}/streams", first.helix), &query, None).await?;
+    Ok(json["data"].as_array().into_iter().flatten().filter(|s| s["type"] == "live").filter_map(|s| s["user_id"].as_str().map(str::to_owned)).collect())
 }
 
 fn lost() -> Failure { Failure::new("Lost the connection to Twitch.") }

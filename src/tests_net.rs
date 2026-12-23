@@ -213,7 +213,7 @@ fn youtube_understands_links() {
 async fn twitch(status: u16) -> (Fake, TcpListener, Arc<Twitch>) {
     let fake = Fake::start(move |a| match format!("{} {}", a.method, a.path).as_str() {
         "GET /users" => (200, json!({ "data": [{ "id": "1", "display_name": "Host" }] }).to_string()),
-        "GET /streams" => (200, json!({ "data": [{ "type": "live" }] }).to_string()),
+        "GET /streams" => (200, json!({ "data": [{ "user_id": "1", "type": "live" }] }).to_string()),
         "POST /moderation/bans" => (status, json!({ "message": "not a moderator" }).to_string()),
         "POST /chat/messages" => (200, json!({ "data": [{ "is_sent": false, "drop_reason": { "message": "too spicy" } }] }).to_string()),
         _ => (204, String::new()),
@@ -235,7 +235,7 @@ async fn tell(socket: &mut Server, kind: &str, payload: Value, about: &str) {
     socket.send(Frame::Text(text.into())).await.unwrap();
 }
 async fn chat(socket: &mut Server, id: &str) {
-    tell(socket, "notification", json!({ "event": { "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "color": "#1E90FF", "message": { "text": "hi Kappa ok", "fragments": [{ "type": "text", "text": "hi ", "emote": null }, { "type": "emote", "text": "Kappa", "emote": { "id": "25", "format": ["static"] } }, { "type": "text", "text": " ok", "emote": null }] },
+    tell(socket, "notification", json!({ "event": { "broadcaster_user_id": "1", "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "color": "#1E90FF", "message": { "text": "hi Kappa ok", "fragments": [{ "type": "text", "text": "hi ", "emote": null }, { "type": "emote", "text": "Kappa", "emote": { "id": "25", "format": ["static"] } }, { "type": "text", "text": " ok", "emote": null }] },
         "badges": [{ "set_id": "moderator" }, { "set_id": "lead_moderator" }] } }), "channel.chat.message").await;
 }
 fn id_of(event: Event) -> String { match event { Event::Said(c) => c.id, other => panic!("expected a message, got {other:?}") } }
@@ -279,7 +279,7 @@ async fn twitch_is_live_only_while_the_stream_is_on() {
         "/streams" => {
             let mut all = answers.lock().unwrap();
             let (status, on) = if all.len() > 1 { all.pop().unwrap() } else { all[0] };
-            (status, if on { json!({ "data": [{ "type": "live" }] }) } else { json!({ "data": [] }) }.to_string())
+            (status, if on { json!({ "data": [{ "user_id": "1", "type": "live" }] }) } else { json!({ "data": [] }) }.to_string())
         }
         _ => (204, String::new()),
     }).await;
@@ -312,6 +312,53 @@ async fn twitch_moves_to_a_new_connection_without_losing_or_subscribing_twice() 
     chat(&mut new, "after").await;
     assert_eq!((id_of(next(&mut events).await), id_of(next(&mut events).await)), ("late".into(), "after".into()));
     assert_eq!(fake.all("POST /eventsub/subscriptions").len(), 4);
+    job.abort();
+}
+
+/// Three channels on one connection: Twitch allows only 3 connections per sign-in, so tabs share one.
+#[tokio::test]
+async fn twitch_reads_several_channels_on_one_connection() {
+    let fake = Fake::start(|a| match a.path.as_str() {
+        "/users" => match a.get("login") {
+            Some("first") => (200, json!({ "data": [{ "id": "1" }] }).to_string()),
+            Some("second") => (200, json!({ "data": [{ "id": "2" }] }).to_string()),
+            _ => (200, json!({ "data": [] }).to_string()),
+        },
+        "/streams" => (200, json!({ "data": [{ "user_id": "2", "type": "live" }] }).to_string()),
+        _ => (204, String::new()),
+    }).await;
+    let sockets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth = signed_in(Platform::Twitch, "");
+    let channels = ["first", "second", "nobody"].map(|name| {
+        let mut tw = Twitch::new(name, auth.clone());
+        (tw.helix, tw.socket) = (fake.url.clone(), format!("ws://{}", sockets.local_addr().unwrap()));
+        Arc::new(tw)
+    });
+    let (tx, mut events) = mpsc::channel(50);
+    let job = tokio::spawn(crate::twitch::watch_all(channels.to_vec(), tx));
+    let mut socket = welcome(&sockets, "s1").await;
+    let mut seen = Vec::new();
+    while seen.len() < 3 { if let (channel, Event::Status { state, .. }) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() { seen.push((channel, state)); } }
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(seen, [("first".into(), State::Offline), ("nobody".into(), State::Problem), ("second".into(), State::Live)]);
+    let subscriptions = fake.all("POST /eventsub/subscriptions");
+    assert_eq!(subscriptions.len(), 8, "four for each channel that exists");
+    assert!(subscriptions.iter().all(|s| s.json()["transport"]["session_id"] == "s1"));
+    let streams = &fake.all("GET /streams")[0];
+    let mut asked: Vec<_> = streams.query.iter().map(|(_, v)| v.as_str()).collect();
+    asked.sort();
+    assert_eq!(asked, ["1", "2"], "one look for all channels");
+    // Each message goes to its own channel. One for a channel that isn't ours goes nowhere.
+    let say = |to: &str, id: &str| json!({ "event": { "broadcaster_user_id": to, "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "message": { "text": "hi" } } });
+    for (to, id) in [("2", "for-second"), ("7", "for-nobody"), ("1", "for-first")] { tell(&mut socket, "notification", say(to, id), "channel.chat.message").await; }
+    let mut said = Vec::new();
+    while said.len() < 2 { if let (channel, Event::Said(c)) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() { said.push((channel, c.id)); } }
+    assert_eq!(said, [("second".into(), "for-second".into()), ("first".into(), "for-first".into())]);
+    // Twitch can stop one channel. The others go on, on the same connection.
+    tell(&mut socket, "revocation", json!({ "subscription": { "status": "authorization_revoked", "condition": { "broadcaster_user_id": "2" } } }), "").await;
+    loop { if let (channel, Event::Status { state: State::Problem, detail, .. }) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() { assert_eq!((channel.as_str(), detail.as_str()), ("second", "Twitch stopped sending chat: authorization revoked.")); break; } }
+    tell(&mut socket, "notification", say("1", "still-first"), "channel.chat.message").await;
+    loop { if let (channel, Event::Said(c)) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() { assert_eq!((channel.as_str(), c.id.as_str()), ("first", "still-first")); break; } }
     job.abort();
 }
 
