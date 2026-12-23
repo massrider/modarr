@@ -4,6 +4,7 @@
 use crate::app::Message;
 use crate::emotes::{FRAME_MS, Picture};
 use crate::view::REGULAR;
+use std::{cell::RefCell, collections::HashMap};
 use iced::advanced::{Layout, Renderer as _, Shell, Text, Widget, image::{self, Renderer as _}, layout, mouse, renderer, text::{Alignment, Difference, LineHeight, Paragraph as _, Renderer as _, Shaping, Wrapping}, widget::{Tree, tree}};
 use iced::{Event, Fill, Font, Length, Point, Rectangle, Shrink, Size, Theme, Vector, alignment, window};
 use std::{sync::LazyLock, time::{Duration, Instant}};
@@ -13,19 +14,33 @@ type Paragraph = <iced::Renderer as iced::advanced::text::Renderer>::Paragraph;
 
 /// Emotes that move all do so on this clock, so the same one looks the same everywhere.
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-/// How wide a space is in the font, for a size of 1.
+/// How wide a space is in the font built in, for a size of 1. Measured for other fonts.
 const SPACE: f32 = 0.28;
 /// Spaces that a line cannot break at.
 const ROOM: &str = "\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}";
 
 /// Pictures on top of each other, over the span with this number.
 pub struct Pile<'a> { pub span: usize, pub pictures: Vec<&'a Picture> }
-pub struct Line<'a> { pub spans: Vec<Span<'a>>, pub piles: Vec<Pile<'a>>, pub size: f32, pub moving: bool, pub faded: bool }
+pub struct Line<'a> { pub spans: Vec<Span<'a>>, pub piles: Vec<Pile<'a>>, pub size: f32, pub font: Font, pub moving: bool, pub faded: bool }
 
 /// Enough spaces for a picture this wide.
-pub fn room(width: f32, size: f32) -> &'static str {
-    let count = (width / (SPACE * size)).ceil() as usize;
+pub fn room(width: f32, size: f32, font: Font) -> &'static str {
+    let count = (width / (space(font) * size)).ceil() as usize;
     &ROOM[..(count * '\u{a0}'.len_utf8()).min(ROOM.len())]
+}
+
+/// How wide one unbreakable space is in this font, for a size of 1.
+fn space(font: Font) -> f32 {
+    if font == REGULAR { return SPACE; }
+    thread_local! { static MEASURED: RefCell<HashMap<Font, f32>> = RefCell::default(); }
+    MEASURED.with(|m| *m.borrow_mut().entry(font).or_insert_with(|| {
+        const COUNT: usize = 20;
+        let spaces = "\u{a0}".repeat(COUNT);
+        let text = Text { content: spaces.as_str(), bounds: Size::INFINITE, size: 100.0.into(), line_height: LineHeight::default(), font, align_x: Alignment::Default, align_y: alignment::Vertical::Top, shaping: Shaping::Advanced, wrapping: Wrapping::None };
+        let width = Paragraph::with_text(text).min_bounds().width / (COUNT as f32 * 100.0);
+        // A font without the character would leave no room at all.
+        if width > 0.05 { width } else { SPACE }
+    }))
 }
 
 struct State { spans: Vec<Span<'static>>, paragraph: Paragraph, now: Instant }
@@ -38,17 +53,17 @@ impl Widget<Message, Theme, iced::Renderer> for Line<'_> {
     fn layout(&mut self, tree: &mut Tree, _: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
         let state = tree.state.downcast_mut::<State>();
         layout::sized(limits, Fill, Shrink, |limits| {
-            fn text<T>(content: T, bounds: Size, size: f32) -> Text<T, Font> {
-                Text { content, bounds, size: size.into(), line_height: LineHeight::default(), font: REGULAR, align_x: Alignment::Default, align_y: alignment::Vertical::Top, shaping: Shaping::Advanced, wrapping: Wrapping::default() }
+            fn text<T>(content: T, bounds: Size, size: f32, font: Font) -> Text<T, Font> {
+                Text { content, bounds, size: size.into(), line_height: LineHeight::default(), font, align_x: Alignment::Default, align_y: alignment::Vertical::Top, shaping: Shaping::Advanced, wrapping: Wrapping::default() }
             }
             let bounds = limits.max();
             // Shaping text is slow, so it happens only when something about it has changed.
-            let change = if state.spans == self.spans { state.paragraph.compare(text((), bounds, self.size)) } else { Difference::Shape };
+            let change = if state.spans == self.spans { state.paragraph.compare(text((), bounds, self.size, self.font)) } else { Difference::Shape };
             match change {
                 Difference::None => {}
                 Difference::Bounds => state.paragraph.resize(bounds),
                 Difference::Shape => {
-                    state.paragraph = Paragraph::with_spans(text(&self.spans, bounds, self.size));
+                    state.paragraph = Paragraph::with_spans(text(&self.spans, bounds, self.size, self.font));
                     state.spans = self.spans.iter().cloned().map(Span::to_static).collect();
                 }
             }

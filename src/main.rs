@@ -4,6 +4,7 @@
 mod app;
 mod auth;
 mod emotes;
+mod files;
 #[cfg(windows)]
 mod install;
 mod line;
@@ -15,13 +16,14 @@ mod store;
 mod tests_app;
 #[cfg(test)]
 mod tests_net;
+mod theme;
 mod twitch;
 mod update;
 mod view;
 mod youtube;
 
 use app::{App, Message};
-use iced::{Task, Theme, window};
+use iced::{Task, window};
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 const ICON: &[u8] = include_bytes!("../assets/modarr-64.rgba");
@@ -101,7 +103,7 @@ fn main() -> iced::Result {
     install::refresh();
     iced::application(boot, App::update, view::view)
         .title("Modarr")
-        .theme(|_: &App| Theme::Dark)
+        .theme(|app: &App| app.iced_theme.clone())
         .default_font(view::REGULAR)
         .subscription(App::subscription)
         .window(window::Settings {

@@ -317,9 +317,11 @@ fn a_restart_keeps_everything_that_was_entered() {
     select(&mut a, Platform::Twitch, "a");
     let _ = a.update(Message::NoteDraft("watch".into()));
     let _ = a.update(Message::SaveNote);
+    let _ = a.update(Message::Imported(Ok(Some(PAPER.as_bytes().to_vec()))));
     drop(a);
 
     let mut a = open();
+    assert_eq!((a.skin.name.as_str(), a.skins.len()), ("Paper", 1), "an imported theme and the choice of it stay");
     assert_eq!((all(&a), a.has_google_secret(), a.screen), (["host", "tid", "youtube.com/@host", "gid"].map(String::from), true, Screen::Chat));
     assert_eq!((a.link(Platform::Twitch).account.as_deref(), a.link(Platform::Twitch).state), (Some("mod"), State::Connecting));
     select(&mut a, Platform::Twitch, "a");
@@ -573,4 +575,56 @@ fn look_shared() {
         let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
         assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("{name}.png")).unwrap());
     }
+}
+
+/// A light theme with another font, for the tests.
+const PAPER: &str = r##"{"modarr_theme": 1, "name": "Paper", "font": "DejaVu Serif", "text_size": 19,
+    "colors": {"background": "#f4efe6", "panel": "#e9e2d4", "raised": "#ddd4c2", "hover": "#efe8dc", "control": "#e2dac9", "border": "#c9bfab", "line": "#a99f8b",
+        "text": "#22201c", "muted": "#5d574c", "bright": "#000000", "accent": "#1f5fa8", "accent_hover": "#2a6fc0", "on_accent": "#ffffff", "chosen": "#cfdcec", "selection": "#b6cbe6",
+        "notice": "#7a4b00", "twitch": "#5a3cb0", "youtube": "#b3261e", "names": ["#1f5fa8", "#8a2f7a", "#2b6b3f", "#9a4a00"]}}"##;
+
+#[test]
+fn themes_are_imported_replaced_and_removed() {
+    let mut a = app(FULL);
+    let import = |a: &mut App, file: &str| { let _ = a.update(Message::Imported(Ok(Some(file.as_bytes().to_vec())))); };
+    import(&mut a, PAPER);
+    assert_eq!((a.skin.name.as_str(), a.skin.size, &a.skin_note), ("Paper", Some(19.0), &None));
+    import(&mut a, &PAPER.replace("#f4efe6", "#ffffff"));
+    assert_eq!((a.skins.len(), a.said.0.as_str()), (1, "Replaced the theme \"Paper\"."));
+    // The built-in one cannot be replaced, and can always be gone back to.
+    import(&mut a, r##"{"modarr_theme": 1, "name": "Modarr", "colors": {"text": "#333333"}}"##);
+    assert_eq!(a.skin.name, "Modarr (imported)");
+    assert!(a.skin_note.as_deref().is_some_and(|n| n.starts_with("Hard to read: text on background")), "{:?}", a.skin_note);
+    let _ = a.update(Message::Skin("Modarr".into()));
+    assert_eq!(a.skin, crate::theme::Skin::built_in());
+    let _ = a.update(Message::Skin("Paper".into()));
+    a.screen = Screen::Settings;
+    click(&mut a, "Remove");
+    assert_eq!((a.skin.name.as_str(), a.skins.len()), ("Modarr", 1));
+    // A bad file changes nothing and says why.
+    import(&mut a, "not a theme");
+    assert_eq!((a.skin.name.as_str(), a.failed.last().map(String::as_str)), ("Modarr", Some("That file is not a theme: it is not JSON.")));
+    import(&mut a, r#"{"modarr_theme": 1, "name": "Gone", "font": "No Such Font Anywhere"}"#);
+    assert!(a.skin_note.as_deref().is_some_and(|n| n.contains("\"No Such Font Anywhere\" is not installed")), "{:?}", a.skin_note);
+}
+
+/// Draws a light theme with another font and larger text to target/look-paper-*.png. Run with: ./check.sh test look_paper -- --ignored
+#[test]
+#[ignore = "writes images to look at"]
+fn look_paper() {
+    for (look, size) in [(Look::Minimal, FULL), (Look::Minimal, Size::new(380.0, 600.0)), (Look::Classic, FULL)] {
+        let mut a = app(size);
+        let _ = a.update(Message::Look(look));
+        let _ = a.update(Message::Imported(Ok(Some(PAPER.as_bytes().to_vec()))));
+        net(&mut a, Event::Said(Chat { color: Some([0xf0, 0xf0, 0x40]), from: Some("guest_streamer".into()), ..chat("y", Platform::Twitch, "yellow_name", "a pale yellow name on a light theme") }));
+        select(&mut a, Platform::Twitch, "y");
+        let name = format!("target/look-paper-{}-{}", look.name(), size.width);
+        let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
+        assert!(screen(&a).snapshot(&a.iced_theme).unwrap().matches_image(format!("{name}.png")).unwrap());
+    }
+    let mut a = app(Size::new(1000.0, 900.0));
+    let _ = a.update(Message::Imported(Ok(Some(PAPER.as_bytes().to_vec()))));
+    a.screen = Screen::Settings;
+    let _ = std::fs::remove_file("target/look-paper-settings-tiny-skia.png");
+    assert!(screen(&a).snapshot(&a.iced_theme).unwrap().matches_image("target/look-paper-settings.png").unwrap());
 }

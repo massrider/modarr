@@ -42,7 +42,8 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 - Send a message to one chat or both
 - Find messages by name or text
 - Emotes from Twitch, YouTube, 7TV, BTTV and FFZ, moving, still or off
-- Two themes: Minimal, which is just the chat, and Classic, with larger text and a panel beside it
+- Two layouts: Minimal, which is just the chat, and Classic, with larger text and a panel beside it
+- Themes you can make and share: colours, and the font and size of the chat
 - Small window that can stay on top of your game
 - One-click updates, installed only if they are signed by Modarr's maker
 
@@ -75,6 +76,56 @@ Open **Settings** and enter the channel you moderate. What else you need depends
 2. Set up the OAuth consent screen and add your own Google account as a test user.
 3. Create an OAuth client of the type **Desktop app**.
 4. Copy the client ID and secret into Modarr and click **Sign in to YouTube**.
+
+## Themes
+
+**Settings → Theme** has **Save as file**, which writes the theme in use to a small text file. Change it in any text editor, then **Import theme**. Share the file and anyone can import it. Modarr keeps a copy, so the file can be moved or deleted afterwards.
+
+```json
+{
+  "modarr_theme": 1,
+  "name": "Paper",
+  "font": "Georgia",
+  "text_size": 17,
+  "colors": {
+    "background": "#f4efe6",
+    "text": "#22201c",
+    "names": ["#1f5fa8", "#8a2f7a", "#2b6b3f"]
+  }
+}
+```
+
+Everything but `modarr_theme` and `name` can be left out, and anything left out stays as in the built-in theme. `font` is the name of a font installed on the PC and is used for the chat. `text_size` is the size of chat text, from 10 to 24. `names` are 1 to 12 colours for people who have not picked a colour of their own. Colours are written `#rrggbb`.
+
+| Colour | Built-in | Used for |
+|---|---|---|
+| `background` | `#151517` | Behind everything |
+| `panel` | `#1c1c1f` | Bars, the side panel and the line to type in |
+| `raised` | `#28282c` | The message that is picked, and boxes |
+| `hover` | `#202024` | A message under the pointer |
+| `control` | `#2d2d32` | Buttons |
+| `border` | `#38383d` | Thin lines, and the picked choice |
+| `line` | `#4c4c53` | Edges of buttons and boxes |
+| `text` | `#ececee` | Words |
+| `muted` | `#ababb3` | Times and quieter words |
+| `bright` | `#ffffff` | Names in Classic, and picked choices |
+| `accent` | `#66b5ff` | Main buttons and the box being typed in |
+| `accent_hover` | `#8cc7ff` | Main buttons under the pointer |
+| `on_accent` | `#071a2c` | Words on main buttons |
+| `chosen` | `#1d3247` | Where a message is sent to |
+| `selection` | `#2f5f8f` | Selected text |
+| `live` | `#ff3b45` | The dot for a stream that is on |
+| `notice` | `#f0c063` | Trouble and warnings |
+| `twitch` | `#bda4ff` | Twitch |
+| `youtube` | `#ff9d97` | YouTube |
+| `switch_on` | `#2f7fc4` | A switch that is on |
+| `switch_off` | `#5a5a62` | A switch that is off |
+| `ban_track` | `#2c1a17` | The ban button |
+| `ban_fill` | `#b93425` | The ban button while it is held |
+| `ban_border` | `#d9503f` | The edge of the ban button |
+| `on_ban` | `#ffffff` | Words on the ban button |
+
+A theme that is hard to read still loads, and Settings says which colours are the problem. Usernames are made lighter or darker by themselves until they can be read.
 
 ## FAQ
 

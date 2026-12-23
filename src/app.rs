@@ -4,6 +4,7 @@ use crate::emotes::{self, Arrived, Emotes, Motion};
 use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, State};
 use crate::signin::{self, Code};
 use crate::store::{Logged, Note, Room, Store, now};
+use crate::theme::{BUILT_IN, Skin};
 use crate::twitch::{self, Twitch};
 use crate::update::{self, Release};
 use crate::youtube::{self, YouTube};
@@ -27,7 +28,7 @@ fn key(c: &Chat) -> Key { (c.platform, c.id.clone()) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen { Chat, Settings }
-/// How the chat is laid out. Called a theme on screen, but iced has a `Theme` of its own.
+/// How the chat is laid out. Called the layout on screen; it was called a theme until 0.8.0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look { Minimal, Classic }
 impl Look {
@@ -53,6 +54,8 @@ pub enum Message {
     /// True when someone asked. A check that runs by itself fails quietly.
     LookForUpdate(bool), Newest(bool, Outcome<Option<Release>>), Update, Updated(Outcome<()>),
     Install, Installed(Outcome<()>),
+    /// A theme by its name.
+    Skin(String), ImportSkin, Imported(Outcome<Option<Vec<u8>>>), RemoveSkin, SaveSkin, SavedSkin(Outcome<bool>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +104,13 @@ pub struct App {
     pub size: Size,
     pub screen: Screen,
     pub look: Look,
+    pub skin: Skin,
+    /// Imported themes. The built-in one is not in here.
+    pub skins: Vec<Skin>,
+    /// What is wrong with the theme in use, if anything: hard to read, a font that is missing.
+    pub skin_note: Option<String>,
+    /// iced's own theme, for what Modarr does not draw itself, like scroll bars.
+    pub iced_theme: iced::Theme,
     pub emotes: Emotes,
     pub find: Option<String>,
     pub draft: String,
@@ -116,6 +126,16 @@ pub struct App {
     pub icon: iced::widget::image::Handle,
     /// Opens a page in the browser. Tests swap it out.
     pub browse: fn(&str),
+}
+
+/// What the person should know about a theme: the theme loads as it was made, even when it is hard to read.
+fn note(skin: &Skin) -> Option<String> {
+    let mut all = Vec::new();
+    let hard = skin.palette.hard_to_read();
+    if !hard.is_empty() { all.push(format!("Hard to read: {}.", hard.join(", "))); }
+    if let Some(font) = &skin.font && !crate::theme::is_installed(font) { all.push(format!("The font \"{font}\" is not installed on this PC, so the chat uses another one.")); }
+    if !skin.ignored.is_empty() { all.push(format!("Not used, because Modarr does not know them: {}.", skin.ignored.join(", "))); }
+    (!all.is_empty()).then(|| all.join(" "))
 }
 
 /// A running connection. Two are the same one when platform and run match.
@@ -143,13 +163,17 @@ impl App {
         let first = store.get("opened").is_none();
         let look = Look::ALL.into_iter().find(|l| store.get("theme").as_deref() == Some(l.name())).unwrap_or(Look::Minimal);
         let motion = Motion::ALL.into_iter().find(|m| store.get("emotes").as_deref() == Some(m.name())).unwrap_or(Motion::Moving);
+        // Each is kept as the file it came from, and checked again here like any file.
+        let files: Vec<String> = store.get("themes").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let skins: Vec<Skin> = files.iter().filter_map(|f| Skin::read(f.as_bytes()).ok()).collect();
+        let skin = store.get("colors").and_then(|name| skins.iter().find(|s| s.name == name).cloned()).unwrap_or_else(Skin::built_in);
         let mut app = Self {
             links: [link(Platform::Twitch), link(Platform::YouTube)], chat: Vec::new(),
             rooms: Platform::ALL.map(|platform| Room { platform, channel: String::new() }),
             connected: Default::default(),
             store, vault, twitch_auth, youtube_auth, twitch: None, youtube: None, waiting: Vec::new(), pointing: false, selected: None,
             person: Person::default(), tab: Tab::Messages, note: String::new(), hold: None, pinned: false, size: FULL,
-            screen: if first { Screen::Settings } else { Screen::Chat }, look, emotes: Emotes::new(motion), find: None, draft: String::new(),
+            screen: if first { Screen::Settings } else { Screen::Chat }, look, skin_note: note(&skin), iced_theme: skin.iced(), skin, skins, emotes: Emotes::new(motion), find: None, draft: String::new(),
             said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
         };
@@ -159,6 +183,8 @@ impl App {
 
     pub fn link(&self, p: Platform) -> &Link { &self.links[p as usize] }
     fn link_mut(&mut self, p: Platform) -> &mut Link { &mut self.links[p as usize] }
+    /// The theme's size for chat text, or the layout's own.
+    pub fn chat_size(&self, layout: f32) -> f32 { self.skin.size.unwrap_or(layout) }
     pub fn is_small(&self) -> bool { self.size.width < SIDE_PANEL_FROM }
     pub fn is_first_open(&self) -> bool { self.store.get("opened").is_none() }
     pub fn has_google_secret(&self) -> bool { self.youtube_auth.client_secret.is_some() }
@@ -175,6 +201,19 @@ impl App {
         self.failed.retain(|f| *f != text);
         self.failed.push(text);
     }
+    fn wear(&mut self, skin: Skin) {
+        self.skin_note = note(&skin);
+        self.iced_theme = skin.iced();
+        let saved = self.store.set("colors", &skin.name);
+        self.kept(saved);
+        self.skin = skin;
+    }
+    fn keep_skins(&mut self) {
+        let files: Vec<String> = self.skins.iter().map(Skin::write).collect();
+        let saved = self.store.set("themes", &json!(files).to_string());
+        self.kept(saved);
+    }
+
     /// Losing history quietly would be worse than a message.
     fn kept<T>(&mut self, result: rusqlite::Result<T>) -> Option<T> {
         match result { Ok(value) => Some(value), Err(e) => { self.warn(format!("Could not use the history on this PC: {e}")); None } }
@@ -514,6 +553,39 @@ impl App {
             Message::Open(Screen::Chat) => self.leave_connections(),
             Message::Open(screen) => self.screen = screen,
             Message::Look(look) => { self.look = look; let saved = self.store.set("theme", look.name()); self.kept(saved); }
+            Message::Skin(name) => {
+                let Some(skin) = self.skins.iter().find(|s| s.name == name).cloned().or_else(|| (name == BUILT_IN).then(Skin::built_in)) else { return Task::none() };
+                self.wear(skin);
+            }
+            Message::ImportSkin => return window::latest().and_then(|id| window::run(id, crate::files::owner)).then(|owner| Task::perform(crate::files::open(owner), Message::Imported)),
+            Message::Imported(Ok(None)) => {}
+            Message::Imported(Ok(Some(bytes))) => match Skin::read(&bytes) {
+                Err(why) => self.warn(why),
+                Ok(mut skin) => {
+                    if skin.name == BUILT_IN { skin.name = format!("{BUILT_IN} (imported)"); }
+                    // A theme with the same name is an older copy of it.
+                    let had = self.skins.iter().any(|s| s.name == skin.name);
+                    self.skins.retain(|s| s.name != skin.name);
+                    self.skins.push(skin.clone());
+                    self.keep_skins();
+                    self.say(format!("{} \"{}\".", if had { "Replaced the theme" } else { "Imported the theme" }, skin.name));
+                    self.wear(skin);
+                }
+            },
+            Message::Imported(Err(e)) => self.warn(e.message),
+            Message::RemoveSkin => {
+                let name = self.skin.name.clone();
+                self.skins.retain(|s| s.name != name);
+                self.keep_skins();
+                self.wear(Skin::built_in());
+                self.say(format!("Removed the theme \"{name}\"."));
+            }
+            Message::SaveSkin => {
+                let (name, file) = (self.skin.name.clone(), self.skin.write());
+                return window::latest().and_then(|id| window::run(id, crate::files::owner)).then(move |owner| Task::perform(crate::files::save(owner, name.clone(), file.clone()), Message::SavedSkin));
+            }
+            Message::SavedSkin(Ok(saved)) => if saved { self.say("Saved the theme. Change it in any text editor, then import it."); },
+            Message::SavedSkin(Err(e)) => self.warn(e.message),
             Message::Motion(motion) => { self.emotes.motion = motion; self.emotes.stale = true; let saved = self.store.set("emotes", motion.name()); self.kept(saved); }
             Message::Emotes(arrived) => { let hold = self.holding_still(); self.emotes.arrive(arrived, hold); }
             Message::Opened(id) => return window::scale_factor(id).map(Message::Scale),
