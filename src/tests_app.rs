@@ -346,6 +346,12 @@ fn page_pictures() {
             net(&mut a, Event::Said(Chat { ts: evening + i as i64 * 11_000, ..chat(&format!("p{i}"), *p, user, text) }));
         }
         net(&mut a, Event::Deleted { platform: T, id: "p8".into() });
+        // A second tab, with something new in it.
+        let _ = a.update(Message::AddTab);
+        let _ = a.update(Message::Edit(Field::TwitchChannel, "speedrun_cafe".into()));
+        let _ = a.update(Message::Open(Screen::Chat));
+        let _ = a.update(Message::OpenTab(0));
+        let _ = a.update(Message::Net(for_twitch(&a, "speedrun_cafe"), Event::Said(chat("s1", T, "visitor", "hello"))));
         select(&mut a, T, "p16");
         let _ = std::fs::remove_file(format!("images/{name}-tiny-skia.png"));
         assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("images/{name}.png")).unwrap());
