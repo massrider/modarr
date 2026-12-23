@@ -29,11 +29,14 @@ pub async fn twitch_code(auth: &Auth, url: &str) -> Outcome<Code> {
 pub async fn twitch_wait(auth: &Auth, code: &Code, users: &str) -> Outcome<String> {
     let form = [("client_id", &*auth.client_id), ("scopes", SCOPES), ("device_code", &*code.device), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")];
     let asking = async {
+        let mut every = code.every;
         loop {
-            sleep(Duration::from_secs(code.every)).await;
+            sleep(Duration::from_secs(every)).await;
             // A network blip is not a no: keep asking until the code runs out.
             let Ok((status, json)) = answer(auth.http.post(&auth.token_url).form(&form), "Twitch").await else { continue };
             if status == 200 { return tokens(&json); }
+            // Asked too often. The device sign-in standard (RFC 8628) says to wait 5 seconds longer from then on.
+            if json["message"] == "slow_down" { every += 5; continue; }
             if json["message"] != "authorization_pending" {
                 return Err(Failure::new(format!("Twitch refused the sign-in: {}", json["message"].as_str().unwrap_or("no reason given"))));
             }

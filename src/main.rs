@@ -45,8 +45,44 @@ fn vault() -> Arc<dyn auth::Vault> {
 /// Deletes everything that Modarr keeps on this PC. The sign-ins go first: they matter most.
 #[cfg(windows)]
 fn forget() -> model::Outcome<()> {
+    // Cancelled with Twitch and Google first, as Sign out does: a copy that someone took would go on working.
+    // Each app needs its client ID for that. If the PC is offline they are still deleted here.
+    let secrets = vault();
+    let store = store::Store::open(&folder().join("modarr.db")).ok();
+    let id = |key: &str| store.as_ref().and_then(|s| s.get(key)).unwrap_or_default();
+    let (twitch, youtube) = (app::twitch_app(&id("twitchClientId"), &secrets), app::google(&id("googleClientId"), &secrets));
+    // The history file is deleted below, so it must be closed by then.
+    drop(store);
+    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        let _ = runtime.block_on(async { tokio::join!(twitch.sign_out(), youtube.sign_out()) });
+    }
     for name in model::Platform::ALL.map(model::Platform::key).into_iter().chain([app::GOOGLE_SECRET]) { vault().save(name, None)?; }
     fs::remove_dir_all(folder()).map_err(|e| model::Failure::new(format!("Could not delete the history: {e}")))
+}
+
+/// Whether this copy may run. Two copies would use up each other's Twitch sign-in, so only one may.
+enum Claim {
+    /// Held until Modarr closes.
+    Mine(#[allow(dead_code)] fs::File),
+    Taken,
+    /// No lock could be made anywhere, so there is no telling.
+    Unknown,
+}
+/// Locks the first of `places` where a lock can be made. `tries` gives a copy that is closing time to go.
+fn claim(places: &[PathBuf], tries: u32) -> Claim {
+    for place in places {
+        let Ok(file) = fs::File::create(place) else { continue };
+        for n in 0..tries {
+            if n > 0 { std::thread::sleep(Duration::from_millis(100)); }
+            match file.try_lock() {
+                Ok(()) => return Claim::Mine(file),
+                Err(fs::TryLockError::WouldBlock) if n + 1 == tries => return Claim::Taken,
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(_)) => break,
+            }
+        }
+    }
+    Claim::Unknown
 }
 
 fn boot() -> (App, Task<Message>) {
@@ -83,21 +119,23 @@ fn main() -> iced::Result {
     #[cfg(windows)]
     only_system_dlls::from_now_on();
     let _ = fs::create_dir_all(folder());
-    // Two copies would use up each other's Twitch sign-in, so the second one leaves.
-    let lock = fs::File::create(folder().join("lock"));
     // After an update, the old copy is just closing.
     let tries = if std::env::args().any(|a| a == update::WAIT) { 100 } else { 1 };
-    let is_taken = |file: &fs::File| (0..tries).all(|n| {
-        if n > 0 { std::thread::sleep(Duration::from_millis(100)); }
-        matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
-    });
-    let is_running = lock.as_ref().is_ok_and(is_taken);
+    let lock = claim(&[folder().join("lock"), std::env::temp_dir().join("Modarr.lock")], tries);
     #[cfg(windows)]
     if std::env::args().any(|a| a == install::UNINSTALL) {
-        install::uninstall(is_running, || { drop(lock); forget() });
+        install::uninstall(matches!(lock, Claim::Taken), || { drop(lock); forget() });
         return Ok(());
     }
-    if is_running { return Ok(()); }
+    match lock {
+        Claim::Mine(_) => {}
+        Claim::Taken => return Ok(()),
+        Claim::Unknown => {
+            #[cfg(windows)]
+            install::tell("Modarr could not make sure that it is open only once, so it did not start. Two copies would sign each other out of Twitch. Windows did not let it write to its own folder or to the folder for temporary files.");
+            return Ok(());
+        }
+    }
     update::tidy();
     #[cfg(windows)]
     install::refresh();
@@ -108,7 +146,30 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .window(window::Settings {
             size: app::FULL, min_size: Some((380.0, 420.0).into()),
-            icon: window::icon::from_rgba(ICON.to_vec(), 64, 64).ok(), ..window::Settings::default()
+            icon: window::icon::from_rgba(ICON.to_vec(), 64, 64).ok(),
+            // Closing waits for a sign-in renewal under way. See `App::leave`.
+            exit_on_close_request: false, ..window::Settings::default()
         })
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_copy_runs_and_a_folder_that_cannot_be_written_is_no_way_round_it() {
+        let dir = std::env::temp_dir().join(format!("modarr-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (here, nowhere) = (dir.join("lock"), dir.join("no/such/folder/lock"));
+        let first = claim(std::slice::from_ref(&here), 1);
+        assert!(matches!(first, Claim::Mine(_)));
+        assert!(matches!(claim(std::slice::from_ref(&here), 2), Claim::Taken));
+        assert!(matches!(claim(&[nowhere.clone(), here.clone()], 1), Claim::Taken), "the second place is checked as well");
+        assert!(matches!(claim(&[nowhere.clone(), dir.join("other")], 1), Claim::Mine(_)));
+        assert!(matches!(claim(&[nowhere], 1), Claim::Unknown));
+        drop(first);
+        assert!(matches!(claim(&[here], 1), Claim::Mine(_)), "free once the first copy has closed");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

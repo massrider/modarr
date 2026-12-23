@@ -349,10 +349,12 @@ fn settings(app: &App) -> El<'_> {
     let rule = || container(space().width(Fill).height(1)).style(|_| container::background(pal().border));
     let updates = choice("Updates", "Automatic ones install while Modarr runs and start the next time it opens, so a stream is never cut off. Every update is checked for Modarr's signature first.".into(), pal().muted,
         [("Ask first", !app.auto_update, Message::AutoUpdate(false)), ("Automatic", app.auto_update, Message::AutoUpdate(true))]);
+    let channel = choice("Update channel", "Stable bundles changes into bigger releases. Nightly gets each small change as soon as it is out. Going back to Stable waits for the next stable release.".into(), pal().muted,
+        crate::update::Channel::ALL.map(|c| (c.name(), app.channel == c, Message::Channel(c))));
     let about = row![text(format!("Modarr {VERSION}")).color(pal().muted), space().width(Fill), update(app)].align_y(Center);
     // The channel boxes are the open tab's.
     let which = (app.tabs.len() > 1).then(|| text(format!("Channels of tab {} of {}: {}", app.open + 1, app.tabs.len(), app.current().name())).font(BOLD));
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(light).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(updates).push(about).spacing(22).max_width(760);
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(light).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(updates).push(channel).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 

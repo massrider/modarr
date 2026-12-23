@@ -114,6 +114,10 @@ impl Auth {
         }
     }
 
+    /// Returns once no renewal is under way. Call it before closing: the platform takes the old renewal code
+    /// back the moment it answers, so closing halfway would lose the new one.
+    pub async fn settled(&self) { drop(self.tokens.lock().await); }
+
     /// One request with this access token, whoever it belongs to.
     pub async fn ask(&self, access: &str, method: &Method, url: &str, query: &[(&str, &str)], body: Option<&Value>) -> Outcome<(u16, Value)> {
         let mut request = self.http.request(method.clone(), url).query(query).bearer_auth(access);
@@ -159,10 +163,22 @@ impl Auth {
         if json["error"] == "invalid_client" {
             return Err(Failure { status: Some(401), message: format!("{name} did not accept the client ID and secret. Check them in Settings."), unsure: false });
         }
-        if status == 400 || status == 401 {
+        // Only a renewal code that is no good any more ends the sign-in. Anything else may be the app's setup,
+        // and deleting the sign-in for it would log the person out at every renewal.
+        let is_dead = match self.platform {
+            Platform::Twitch => json["message"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("Invalid refresh token")),
+            Platform::YouTube => json["error"] == "invalid_grant",
+        };
+        if is_dead {
             *held = None;
             let _ = self.vault.save(self.platform.key(), None);
             return Err(Failure { status: Some(401), message: format!("Your {name} sign-in ran out. Sign in again."), unsure: false });
+        }
+        if status == 400 || status == 401 {
+            let why = json["message"].as_str().or(json["error_description"].as_str()).or(json["error"].as_str()).unwrap_or("no reason given");
+            // Twitch renews without a secret only for apps of the Public type.
+            let hint = if self.platform == Platform::Twitch { " Check that your Twitch app's client type is Public." } else { "" };
+            return Err(Failure { status: Some(401), message: format!("{name} would not renew the sign-in ({status}): {why}.{hint}"), unsure: false });
         }
         let Some(access) = json["access_token"].as_str().filter(|_| status == 200) else {
             return Err(Failure::new(format!("{name} could not renew the sign-in ({status}).")));

@@ -58,9 +58,13 @@ pub enum Message {
     Tab(Tab), NoteDraft(String), SaveNote, DeleteNote(i64),
     Edit(Field, String), Connect(Platform), SignIn(Platform), Code(Outcome<Code>), SignedIn(Platform, Outcome<String>), SignOut(Platform), SignedOut(Platform, Outcome<()>),
     /// True when someone asked. A check that runs by itself fails quietly.
-    LookForUpdate(bool), Newest(bool, Outcome<Option<Release>>), Update, Updated(Outcome<()>),
+    /// The answer says which channel it was for: the channel may have changed while it was on its way.
+    LookForUpdate(bool), Newest(bool, update::Channel, Outcome<Option<Release>>), Update, Updated(Outcome<std::path::PathBuf>),
+    /// Closing, by the window's own button or to start a new version. `Leave` comes once no sign-in is
+    /// being renewed, and starts the new version (where it is, and which) if there is one.
+    Close, Leave(Option<(std::path::PathBuf, String)>),
     /// Whether updates install by themselves. One that did is used from the next start, or after Restart.
-    AutoUpdate(bool), AutoInstalled(Release, Outcome<std::path::PathBuf>), Restart,
+    AutoUpdate(bool), Channel(update::Channel), AutoInstalled(Release, Outcome<std::path::PathBuf>), Restart,
     Install, Installed(Outcome<()>),
     /// A theme by its name.
     Brightness(Brightness),
@@ -75,7 +79,7 @@ pub enum Message {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Source {
     /// All tabs share one Twitch connection: Twitch allows only 3 for each sign-in.
-    Twitch { run: u64, channel: String },
+    Twitch { channel: String },
     YouTube { tab: u64, run: u64 },
 }
 
@@ -159,8 +163,9 @@ pub struct App {
     /// The tab on screen, by its place in the bar.
     pub open: usize,
     next_tab: u64,
-    /// Goes up whenever the Twitch channels of any tab change: they all share one connection.
-    twitch_run: u64,
+    /// The Twitch channels of every tab, for the one connection they share. It subscribes to what is
+    /// added and drops what goes, without reconnecting the others.
+    twitch_wanted: tokio::sync::watch::Sender<Vec<Arc<Twitch>>>,
     accounts: [Account; 2],
     pointing: bool,
     pub selected: Option<Chat>,
@@ -194,6 +199,7 @@ pub struct App {
     pub update: Update,
     /// Updates install by themselves, without restarting. Off unless the person turns it on.
     pub auto_update: bool,
+    pub channel: update::Channel,
     /// Running from wherever it was downloaded to, and not yet an app that Windows knows.
     pub can_install: bool,
     pub icon: iced::widget::image::Handle,
@@ -211,12 +217,12 @@ fn note(skin: &Skin) -> Option<String> {
     (!all.is_empty()).then(|| all.join(" "))
 }
 
-/// The one Twitch connection. Two are the same one when the run matches.
-struct TwitchWatch { run: u64, channels: Vec<Arc<Twitch>> }
-impl Hash for TwitchWatch { fn hash<H: Hasher>(&self, h: &mut H) { ("twitch", self.run).hash(h) } }
+/// The one Twitch connection. There is only ever one, so all are the same.
+struct TwitchWatch(twitch::Wanted);
+impl Hash for TwitchWatch { fn hash<H: Hasher>(&self, h: &mut H) { "twitch".hash(h) } }
 fn listen_twitch(w: &TwitchWatch) -> impl iced::futures::Stream<Item = (String, Event)> + use<> {
-    let channels = w.channels.clone();
-    stream::channel(200, async move |out| twitch::watch_all(channels, out).await)
+    let wanted = w.0.clone();
+    stream::channel(200, async move |out| twitch::watch_all(wanted, out).await)
 }
 /// A tab's YouTube connection. YouTube has no limit on them.
 struct YouTubeWatch { tab: u64, run: u64, youtube: Arc<YouTube> }
@@ -243,6 +249,7 @@ impl App {
         let units = if quota["day"] == youtube::quota_day() { quota["used"].as_u64().unwrap_or(0) as u32 } else { 0 };
         let first = store.get("opened").is_none();
         let auto_update = store.get("autoUpdate").as_deref() == Some("1");
+        let channel = update::Channel::ALL.into_iter().find(|c| store.get("updateChannel").as_deref() == Some(c.name())).unwrap_or(update::Channel::Stable);
         let look = Look::ALL.into_iter().find(|l| store.get("theme").as_deref() == Some(l.name())).unwrap_or(Look::Minimal);
         let motion = Motion::ALL.into_iter().find(|m| store.get("emotes").as_deref() == Some(m.name())).unwrap_or(Motion::Moving);
         // Each is kept as the file it came from, and checked again here like any file.
@@ -252,15 +259,17 @@ impl App {
         let brightness = Brightness::ALL.into_iter().find(|b| store.get("brightness").as_deref() == Some(b.name())).unwrap_or(Brightness::Dark);
         let skin = store.get("colors").and_then(|name| skins.iter().find(|s| s.name == name).cloned()).unwrap_or_else(|| Skin::built_in_for(brightness == Brightness::Light));
         let mut app = Self {
-            next_tab: tabs.len() as u64, tabs, open, twitch_run: 0, accounts,
+            next_tab: tabs.len() as u64, tabs, open, twitch_wanted: tokio::sync::watch::Sender::new(Vec::new()), accounts,
             store, vault, twitch_auth, youtube_auth, pointing: false, selected: None,
             person: Person::default(), tab: Tab::Messages, note: String::new(), hold: None, pinned: false, size: FULL,
             screen: if first { Screen::Settings } else { Screen::Chat }, look, skin_note: note(&skin), iced_theme: skin.iced(), skin, skins, brightness, system_light: false, emotes: Emotes::new(motion), find: None, draft: String::new(),
-            said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, auto_update, can_install: can_install(),
+            said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, auto_update, channel, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
         };
         for i in 0..app.tabs.len() { for platform in Platform::ALL { app.connect(i, platform); } }
         app.emotes.show(app.tabs[open].ids.clone());
+        // The connection starts with the tabs' channels, not with the first message after them.
+        app.share_twitch();
         app
     }
 
@@ -276,7 +285,7 @@ impl App {
     #[cfg(test)]
     /// Where an event for the open tab would come from now.
     pub fn source(&self, p: Platform) -> Source {
-        match p { Platform::Twitch => Source::Twitch { run: self.twitch_run, channel: self.current().rooms[0].channel.clone() }, Platform::YouTube => Source::YouTube { tab: self.current().id, run: self.link(p).run } }
+        match p { Platform::Twitch => Source::Twitch { channel: self.current().rooms[0].channel.clone() }, Platform::YouTube => Source::YouTube { tab: self.current().id, run: self.link(p).run } }
     }
     /// The theme's size for chat text, or the layout's own.
     pub fn chat_size(&self, layout: f32) -> f32 { self.skin.size.unwrap_or(layout) }
@@ -356,7 +365,6 @@ impl App {
         let taken = !channel.is_empty() && self.tabs.iter().enumerate().any(|(j, t)| j != i && t.rooms[platform as usize].channel == channel);
         self.enter(i, Room { platform, channel: if taken { String::new() } else { channel } });
         self.tabs[i].connected[platform as usize] = typed.clone();
-        let had_twitch = self.tabs[i].twitch.is_some();
         let (state, detail) = match platform {
             _ if taken => {
                 match platform { Platform::Twitch => self.tabs[i].twitch = None, Platform::YouTube => self.tabs[i].youtube = None }
@@ -375,8 +383,6 @@ impl App {
                 if self.tabs[i].youtube.is_some() { (State::Connecting, "Connecting.") } else if typed.is_empty() { (State::Off, "") } else { (State::Problem, "Use the channel link, such as youtube.com/@name.") }
             }
         };
-        // The others reconnect too, on the one connection they share.
-        if platform == Platform::Twitch && (had_twitch || self.tabs[i].twitch.is_some()) { self.twitch_run += 1; }
         let link = &mut self.tabs[i].links[platform as usize];
         (link.state, link.detail) = (state, detail.into());
         link.run += 1;
@@ -466,7 +472,6 @@ impl App {
     fn close(&mut self, i: usize) {
         if self.tabs.len() < 2 || i >= self.tabs.len() { return; }
         let closed = self.tabs.remove(i);
-        if closed.twitch.is_some() { self.twitch_run += 1; }
         let was_open = i == self.open;
         if i < self.open || self.open == self.tabs.len() { self.open -= 1; }
         if was_open {
@@ -545,7 +550,7 @@ impl App {
     /// The tab an event is for, if its connection is still the one in use.
     fn tab_of(&self, source: &Source) -> Option<usize> {
         match source {
-            Source::Twitch { run, channel } => (*run == self.twitch_run).then(|| self.tabs.iter().position(|t| t.rooms[0].channel == *channel)).flatten(),
+            Source::Twitch { channel } => self.tabs.iter().position(|t| t.rooms[0].channel == *channel),
             Source::YouTube { tab, run } => self.tabs.iter().position(|t| t.id == *tab && t.links[1].run == *run),
         }
     }
@@ -677,6 +682,13 @@ impl App {
         }
     }
 
+    /// Closes once no sign-in is being renewed. The platform takes the old renewal code back the moment it
+    /// answers, so closing halfway would lose the new one and log the person out at the next start.
+    fn leave(&self, start: Option<(std::path::PathBuf, String)>) -> Task<Message> {
+        let auths = [self.twitch_auth.clone(), self.youtube_auth.clone()];
+        Task::perform(async move { for auth in auths { auth.settled().await; } }, move |()| Message::Leave(start.clone()))
+    }
+
     /// Puts a release in place without restarting. It is used from the next start.
     fn install_quietly(&mut self, release: Release) -> Task<Message> {
         self.update = Update::Installing(release.version.clone());
@@ -687,12 +699,23 @@ impl App {
         // Without new messages there are no new emotes to know, so this needs no timer.
         let lists_may_be_due = matches!(message, Message::Net(..) | Message::Motion(_));
         let task = self.handle(message);
+        self.share_twitch();
         let http = &self.twitch_auth.http;
         let lists = if lists_may_be_due { self.emotes.due() } else { Vec::new() };
         let lists = lists.into_iter().map(|of| Task::perform(emotes::load(http.clone(), emotes::SITES.map(Into::into), of.clone()), move |list| Message::Emotes(Arrived::List { of: of.clone(), list })));
         let pictures = if self.emotes.stale { self.emotes.wanted(self.tabs[self.open].chat.iter()) } else { Vec::new() };
         let pictures = pictures.into_iter().map(|w| Task::perform(emotes::fetch(http.clone(), w), Message::Emotes));
         Task::batch(std::iter::once(task).chain(lists).chain(pictures))
+    }
+
+    /// Tells the Twitch connection about channels that came or went. Only a real change wakes it.
+    fn share_twitch(&self) {
+        let now: Vec<_> = self.tabs.iter().filter_map(|t| t.twitch.clone()).collect();
+        self.twitch_wanted.send_if_modified(|had| {
+            let same = had.len() == now.len() && had.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b));
+            if !same { *had = now; }
+            !same
+        });
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -841,10 +864,13 @@ impl App {
             Message::LookForUpdate(asked) => {
                 if matches!(self.update, Update::Looking | Update::Ready(_) | Update::Installing(_) | Update::Installed { .. }) { return Task::none(); }
                 self.update = Update::Looking;
-                return Task::perform(update::check_github(self.twitch_auth.http.clone()), move |r| Message::Newest(asked, r));
+                let channel = self.channel;
+                return Task::perform(update::check_github(self.twitch_auth.http.clone(), channel), move |r| Message::Newest(asked, channel, r));
             }
-            Message::Newest(_, Ok(Some(release))) if self.auto_update => return self.install_quietly(release),
-            Message::Newest(_, Ok(found)) => self.update = found.map_or(Update::Newest, Update::Ready),
+            // A nightly that turns up after the switch to Stable must never be installed.
+            Message::Newest(asked, channel, _) if channel != self.channel => { self.update = Update::Unknown; return self.handle(Message::LookForUpdate(asked)); }
+            Message::Newest(_, _, Ok(Some(release))) if self.auto_update => return self.install_quietly(release),
+            Message::Newest(_, _, Ok(found)) => self.update = found.map_or(Update::Newest, Update::Ready),
             Message::AutoInstalled(release, Ok(exe)) => {
                 self.say(format!("Version {} is installed. It starts the next time Modarr opens.", release.version));
                 self.update = Update::Installed { version: release.version, exe };
@@ -857,16 +883,30 @@ impl App {
                 self.kept(saved);
                 if on && let Update::Ready(release) = self.update.clone() { return self.install_quietly(release); }
             }
+            // What was found belongs to the other channel. Going back to Stable never goes back a version.
+            Message::Channel(channel) => {
+                self.channel = channel;
+                let saved = self.store.set("updateChannel", channel.name());
+                self.kept(saved);
+                if matches!(self.update, Update::Unknown | Update::Newest | Update::Ready(_)) { self.update = Update::Unknown; return self.handle(Message::LookForUpdate(false)); }
+            }
             Message::Restart => if let Update::Installed { version, exe } = self.update.clone() {
                 if let Err(e) = self.use_typed() { self.warn(e.message); return Task::none(); }
-                match update::start(&exe, &version) { Ok(()) => return iced::exit(), Err(e) => self.warn(e.message) }
+                return self.leave(Some((exe, version)));
             },
-            Message::Newest(asked, Err(e)) => { self.update = Update::Unknown; if asked { self.warn(e.message); } }
+            Message::Close => return self.leave(None),
+            Message::Leave(None) => return iced::exit(),
+            Message::Leave(Some((exe, version))) => match update::start(&exe, &version) {
+                Ok(()) => return iced::exit(),
+                // It is in place all the same, so Restart can try again.
+                Err(e) => { self.warn(e.message); self.update = Update::Installed { version, exe }; }
+            },
+            Message::Newest(asked, _, Err(e)) => { self.update = Update::Unknown; if asked { self.warn(e.message); } }
             Message::Update => if let Update::Ready(release) = &self.update {
                 let release = release.clone();
                 if let Err(e) = self.use_typed() { self.warn(e.message); return Task::none(); }
                 self.update = Update::Installing(release.version.clone());
-                return Task::perform(update::install_here(self.twitch_auth.http.clone(), release), Message::Updated);
+                return Task::perform(update::install_quietly(self.twitch_auth.http.clone(), release), Message::Updated);
             },
             Message::Install => {
                 if let Err(e) = self.use_typed() { self.warn(e.message); return Task::none(); }
@@ -874,19 +914,17 @@ impl App {
                 return Task::perform(async { tokio::task::spawn_blocking(install).await.unwrap_or_else(|e| Err(Failure::new(e.to_string()))) }, Message::Installed);
             }
             Message::Installed(Err(e)) => { self.can_install = true; self.warn(format!("Modarr was NOT installed. {e}")); }
+            Message::Updated(Ok(exe)) => if let Update::Installing(version) = self.update.clone() { return self.leave(Some((exe, version))) },
             // The new copy is waiting for this one to close.
-            Message::Updated(Ok(())) | Message::Installed(Ok(())) => return iced::exit(),
+            Message::Installed(Ok(())) => return self.leave(None),
             Message::Updated(Err(e)) => { self.update = Update::Unknown; self.warn(format!("Modarr was NOT updated. {e}")); }
         }
         Task::none()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let channels: Vec<_> = self.tabs.iter().filter_map(|t| t.twitch.clone()).collect();
-        let twitch = if channels.is_empty() { Subscription::none() } else {
-            Subscription::run_with(TwitchWatch { run: self.twitch_run, channels }, listen_twitch).with(self.twitch_run)
-                .map(|(run, (channel, event))| Message::Net(Source::Twitch { run, channel }, event))
-        };
+        // Runs as long as Modarr does, and waits while there is no Twitch channel.
+        let twitch = Subscription::run_with(TwitchWatch(self.twitch_wanted.subscribe()), listen_twitch).map(|(channel, event)| Message::Net(Source::Twitch { channel }, event));
         let youtube = self.tabs.iter().filter_map(|t| t.youtube.clone().map(|youtube| {
             let (tab, run) = (t.id, t.links[1].run);
             Subscription::run_with(YouTubeWatch { tab, run, youtube }, listen_youtube).with((tab, run)).map(|((tab, run), event)| Message::Net(Source::YouTube { tab, run }, event))
@@ -897,6 +935,7 @@ impl App {
             twitch,
             time::every(LOOK_FOR_UPDATE_EVERY).map(|_| Message::LookForUpdate(false)),
             iced::system::theme_changes().map(Message::SystemTheme),
+            window::close_requests().map(|_| Message::Close),
             window::resize_events().map(|(_, size)| Message::Resized(size)), keys, hold,
             // Emotes are drawn at the exact size of the screen's pixels.
             window::events().filter_map(|(id, event)| match event { window::Event::Opened { .. } | window::Event::Rescaled(_) => Some(Message::Opened(id)), _ => None }),
@@ -925,8 +964,8 @@ fn can_install() -> bool { false }
 #[cfg(not(windows))]
 fn install() -> Outcome<()> { Err(Failure::new("Only Windows has this.")) }
 
-fn twitch_app(id: &str, vault: &Arc<dyn Vault>) -> Auth { Auth::new(Platform::Twitch, "https://id.twitch.tv/oauth2/token", id.trim(), None, vault.clone()) }
-fn google(id: &str, vault: &Arc<dyn Vault>) -> Auth {
+pub fn twitch_app(id: &str, vault: &Arc<dyn Vault>) -> Auth { Auth::new(Platform::Twitch, "https://id.twitch.tv/oauth2/token", id.trim(), None, vault.clone()) }
+pub fn google(id: &str, vault: &Arc<dyn Vault>) -> Auth {
     Auth::new(Platform::YouTube, "https://oauth2.googleapis.com/token", id, vault.load(GOOGLE_SECRET), vault.clone())
 }
 

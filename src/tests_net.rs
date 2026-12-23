@@ -335,7 +335,8 @@ async fn twitch_reads_several_channels_on_one_connection() {
         Arc::new(tw)
     });
     let (tx, mut events) = mpsc::channel(50);
-    let job = tokio::spawn(crate::twitch::watch_all(channels.to_vec(), tx));
+    let (_wanted, list) = tokio::sync::watch::channel(channels.to_vec());
+    let job = tokio::spawn(crate::twitch::watch_all(list, tx));
     let mut socket = welcome(&sockets, "s1").await;
     let mut seen = Vec::new();
     while seen.len() < 3 { if let (channel, Event::Status { state, .. }) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() { seen.push((channel, state)); } }
@@ -359,6 +360,58 @@ async fn twitch_reads_several_channels_on_one_connection() {
     loop { if let (channel, Event::Status { state: State::Problem, detail, .. }) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() { assert_eq!((channel.as_str(), detail.as_str()), ("second", "Twitch stopped sending chat: authorization revoked.")); break; } }
     tell(&mut socket, "notification", say("1", "still-first"), "channel.chat.message").await;
     loop { if let (channel, Event::Said(c)) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() { assert_eq!((channel.as_str(), c.id.as_str()), ("first", "still-first")); break; } }
+    job.abort();
+}
+
+/// Opening, changing or closing a tab changes what the one connection is subscribed to. The other channels
+/// stay connected and miss nothing. Only a new sign-in, which brings new channels, needs a new connection.
+#[tokio::test]
+async fn twitch_adds_and_drops_channels_without_a_new_connection() {
+    let fake = Fake::start(|a| match a.path.as_str() {
+        "/users" => match a.get("login") {
+            Some("first") => (200, json!({ "data": [{ "id": "1" }] }).to_string()),
+            Some("second") => (200, json!({ "data": [{ "id": "2" }] }).to_string()),
+            _ => (200, json!({ "data": [] }).to_string()),
+        },
+        "/streams" => (200, json!({ "data": [] }).to_string()),
+        // Each subscription gets an ID that says what it is for.
+        "/eventsub/subscriptions" if a.method == "POST" => { let b = a.json(); (202, json!({ "data": [{ "id": format!("{}:{}", b["condition"]["broadcaster_user_id"].as_str().unwrap(), b["type"].as_str().unwrap()) }] }).to_string()) }
+        _ => (204, String::new()),
+    }).await;
+    let sockets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth = signed_in(Platform::Twitch, "");
+    let make = |name: &str| { let mut tw = Twitch::new(name, auth.clone()); (tw.helix, tw.socket) = (fake.url.clone(), format!("ws://{}", sockets.local_addr().unwrap())); Arc::new(tw) };
+    let (first, second) = (make("first"), make("second"));
+    let (wanted, list) = tokio::sync::watch::channel(vec![first.clone()]);
+    let (tx, mut events) = mpsc::channel(50);
+    let job = tokio::spawn(crate::twitch::watch_all(list, tx));
+    let mut socket = welcome(&sockets, "s1").await;
+    let state_of = async |events: &mut mpsc::Receiver<(String, Event)>, name: &str| loop {
+        if let (channel, Event::Status { state, .. }) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() && channel == name { return state; }
+    };
+    assert_eq!(state_of(&mut events, "first").await, State::Offline);
+
+    wanted.send_replace(vec![first.clone(), second.clone()]);
+    assert_eq!(state_of(&mut events, "second").await, State::Offline);
+    let posted = fake.all("POST /eventsub/subscriptions");
+    assert_eq!(posted.len(), 8);
+    assert!(posted.iter().all(|s| s.json()["transport"]["session_id"] == "s1"), "on the connection that was open");
+    assert!(timeout(Duration::from_millis(500), sockets.accept()).await.is_err(), "no second connection");
+
+    wanted.send_replace(vec![second.clone()]);
+    let say = |to: &str, id: &str| json!({ "event": { "broadcaster_user_id": to, "message_id": id, "chatter_user_id": "5", "chatter_user_name": "Viewer", "message": { "text": "hi" } } });
+    // Once the first is dropped, its messages go nowhere and the second's still arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (to, id) in [("1", "for-first"), ("2", "for-second")] { tell(&mut socket, "notification", say(to, id), "channel.chat.message").await; }
+    loop { if let (channel, Event::Said(c)) = timeout(Duration::from_secs(8), events.next()).await.unwrap().unwrap() { assert_eq!((channel.as_str(), c.id.as_str()), ("second", "for-second")); break; } }
+    let mut deleted: Vec<_> = fake.all("DELETE /eventsub/subscriptions").iter().map(|a| a.get("id").unwrap().to_owned()).collect();
+    deleted.sort();
+    assert_eq!(deleted, ["1:channel.chat.clear", "1:channel.chat.clear_user_messages", "1:channel.chat.message", "1:channel.chat.message_delete"]);
+
+    // A new sign-in comes with new channels, and they need a connection of their own.
+    wanted.send_replace(vec![make("second")]);
+    let _new = welcome(&sockets, "s2").await;
+    assert_eq!(state_of(&mut events, "second").await, State::Offline);
     job.abort();
 }
 
@@ -416,6 +469,23 @@ async fn a_renewal_finishes_even_when_the_request_is_dropped() {
     assert_eq!(auth.tokens().await.unwrap().refresh, "r2");
 }
 
+/// Closing waits for a renewal under way: the old code stops working the moment the platform answers,
+/// so closing halfway would lose the new one and log the person out at the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn closing_waits_for_a_renewal_under_way() {
+    let fake = Fake::start(|a| if a.path == "/token" {
+        std::thread::sleep(Duration::from_millis(300));
+        (200, json!({ "access_token": "new", "refresh_token": "r2" }).to_string())
+    } else if a.headers.contains("Bearer new") { (200, "{}".into()) } else { (401, "{}".into()) }).await;
+    let auth = signed_in(Platform::Twitch, &format!("{}/token", fake.url));
+    let (asker, url) = (auth.clone(), fake.url.clone());
+    let _job = tokio::spawn(async move { asker.call(reqwest::Method::GET, &url, &[], None).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(timeout(Duration::from_millis(50), auth.settled()).await.is_err(), "still renewing, so not settled");
+    auth.settled().await;
+    assert_eq!(auth.tokens().await.unwrap().refresh, "r2");
+}
+
 #[tokio::test]
 async fn a_failed_new_sign_in_keeps_the_old_one() {
     let fake = Fake::start(|a| match a.path.as_str() {
@@ -442,13 +512,27 @@ async fn a_lost_answer_is_not_called_a_refusal() {
     assert!(!failed(auth.call(reqwest::Method::POST, "http://127.0.0.1:1", &[], None).await), "never connected, so never sent");
 }
 
+/// Only a renewal code that is no good any more throws the sign-in away. Each answer is the platform's own:
+/// a Twitch app of the Confidential type is refused for want of a secret, and that sign-in is fine.
 #[tokio::test]
-async fn a_dead_sign_in_is_forgotten() {
-    let fake = Fake::start(|a| (if a.path == "/token" { 400 } else { 401 }, "{}".into())).await;
-    let auth = signed_in(Platform::YouTube, &format!("{}/token", fake.url));
-    let failure = auth.call(reqwest::Method::GET, &fake.url, &[], None).await.unwrap_err();
-    assert!(failure.message.contains("Sign in again"));
-    assert!(auth.tokens().await.is_none());
+async fn only_a_dead_renewal_code_throws_the_sign_in_away() {
+    for (platform, status, body, is_dead) in [
+        (Platform::Twitch, 400, json!({ "error": "Bad Request", "status": 400, "message": "Invalid refresh token" }), true),
+        (Platform::Twitch, 400, json!({ "error": "Bad Request", "status": 400, "message": "missing client secret" }), false),
+        (Platform::Twitch, 401, json!({ "error": "Unauthorized", "status": 401, "message": "invalid client" }), false),
+        (Platform::YouTube, 400, json!({ "error": "invalid_grant", "error_description": "Token has been expired or revoked." }), true),
+        (Platform::YouTube, 400, json!({ "error": "invalid_request" }), false),
+    ] {
+        let answer = body.to_string();
+        let fake = Fake::start(move |a| if a.path == "/token" { (status, answer.clone()) } else { (401, "{}".into()) }).await;
+        let auth = signed_in(platform, &format!("{}/token", fake.url));
+        let failure = auth.call(reqwest::Method::GET, &fake.url, &[], None).await.unwrap_err();
+        assert_eq!(auth.tokens().await.is_none(), is_dead, "{body}");
+        if is_dead { assert!(failure.message.contains("Sign in again"), "{}", failure.message); continue; }
+        let why = body["message"].as_str().or(body["error"].as_str()).unwrap();
+        assert!(failure.message.contains(why), "{}", failure.message);
+        assert_eq!(platform == Platform::Twitch, failure.message.contains("Public"), "{}", failure.message);
+    }
 }
 
 #[tokio::test]
@@ -488,6 +572,22 @@ async fn twitch_sign_in_waits_for_the_browser() {
     assert_eq!(code.code, "AB");
     assert_eq!(signin::twitch_wait(&auth, &code, &format!("{}/users", fake.url)).await.unwrap(), "Me");
     assert_eq!(auth.tokens().await.unwrap().account_id, "7");
+}
+
+/// "slow_down" asks for more time between questions, as the device sign-in standard (RFC 8628) has it. It is not a no.
+#[tokio::test]
+async fn twitch_sign_in_slows_down_when_asked() {
+    let turns = Mutex::new(0);
+    let fake = Fake::start(move |a| match a.path.as_str() {
+        "/device" => (200, json!({ "verification_uri": "https://www.twitch.tv/activate", "user_code": "AB", "device_code": "d", "interval": 1, "expires_in": 60 }).to_string()),
+        "/token" => { let mut n = turns.lock().unwrap(); *n += 1; if *n < 2 { (400, json!({ "status": 400, "message": "slow_down" }).to_string()) } else { (200, json!({ "access_token": "a", "refresh_token": "r" }).to_string()) } }
+        _ => (200, json!({ "data": [{ "id": "7", "display_name": "Me" }] }).to_string()),
+    }).await;
+    let auth = Auth::new(Platform::Twitch, &format!("{}/token", fake.url), "cid", None, Arc::new(MemoryVault::default()));
+    let code = signin::twitch_code(&auth, &format!("{}/device", fake.url)).await.unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(signin::twitch_wait(&auth, &code, &format!("{}/users", fake.url)).await.unwrap(), "Me");
+    assert!(started.elapsed() >= Duration::from_secs(6), "waited 5 seconds longer after it was asked to");
 }
 
 #[tokio::test]
@@ -556,10 +656,15 @@ async fn an_update_is_installed_only_when_it_is_genuine() {
         "/forged" => (200, release(&url, "99.0.0", "evil", "forged.sig")),
         "/renamed" => (200, release(&url, "99.0.0", "app", "old")),
         "/garbled" => (200, release(&url, "99.0.0", "app", "evil")),
+        "/oversized" => (200, release(&url, "99.0.0", "app", "huge.sig")),
+        // Far more than any signature. A download is not kept in memory past what it can be.
+        "/huge.sig" => (200, "A".repeat(100_000)),
         "/unsigned" => (200, release(&url, "99.0.0", "app", "good").replace("Modarr.exe.sig", "notes.txt")),
         "/same" => (200, release(&url, update::VERSION, "app", "good")),
         "/older" => (200, release(&url, "0.0.9", "app", "old")),
         "/elsewhere" => (200, release("https://evil.example", "99.0.0", "app", "good")),
+        "/list" => (200, format!("[{}]", [("9.0.0", true), ("1.0.2", false), ("1.1.0", false), ("weird", false), ("1.0.5", false)]
+            .map(|(v, draft)| { let mut r: serde_json::Value = serde_json::from_str(&release(&url, v, "app", "good")).unwrap(); r["draft"] = json!(draft); r.to_string() }).join(","))),
         "/app" => (200, "new app".into()),
         "/evil" => (200, "evil app".into()),
         "/good" => (200, good.clone()),
@@ -573,6 +678,9 @@ async fn an_update_is_installed_only_when_it_is_genuine() {
     assert_eq!((ask("same").await, ask("older").await), (Ok(None), Ok(None)));
     assert!(ask("elsewhere").await.is_err() && ask("missing").await.is_err());
     assert!(ask("unsigned").await.unwrap_err().message.contains("not signed"));
+    // Nightly takes the highest version of all, but never a draft and never one it cannot read.
+    let nightly = async |own: &str| update::check_nightly(&http, &format!("{}/list", fake.url), &fake.url, own).await.unwrap().map(|r| r.version);
+    assert_eq!((nightly("1.0.0").await.as_deref(), nightly("1.1.0").await), (Some("1.1.0"), None));
 
     let folder = std::env::temp_dir().join(format!("modarr-update-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -584,9 +692,15 @@ async fn an_update_is_installed_only_when_it_is_genuine() {
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old app", "{bad}");
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "{bad} left something behind");
     }
+    let oversized = ask("oversized").await.unwrap().unwrap();
+    assert!(update::install(&http, &oversized, &exe, &key).await.unwrap_err().message.contains("too big"));
     let newer = ask("newer").await.unwrap().unwrap();
     update::install(&http, &newer, &exe, &key).await.unwrap();
     assert_eq!((std::fs::read_to_string(&exe).unwrap().as_str(), std::fs::read_to_string(folder.join("Modarr.old")).unwrap().as_str()), ("new app", "old app"));
+    // The next start clears away the old copy, and half a download that a crash left behind.
+    std::fs::write(folder.join("Modarr.new"), "half").unwrap();
+    update::tidy_at(&exe);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().flatten().map(|f| f.file_name()).collect::<Vec<_>>(), ["Modarr.exe"]);
     std::fs::remove_dir_all(folder).unwrap();
 }
 

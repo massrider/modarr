@@ -9,11 +9,26 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::{Path, PathBuf}, time::Duration};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The newest stable release. GitHub leaves pre-releases out of it.
 pub const LATEST: &str = "https://api.github.com/repos/massrider/modarr/releases/latest";
+/// Every release, nightlies included, newest first.
+pub const ALL: &str = "https://api.github.com/repos/massrider/modarr/releases?per_page=30";
+
+/// Which releases to take. Stable ones bundle changes and move the middle number (0.9.0); nightlies are
+/// GitHub pre-releases that carry one small change each and move the last number (0.8.1, 0.8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel { Stable, Nightly }
+impl Channel {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Nightly];
+    pub fn name(self) -> &'static str { match self { Self::Stable => "Stable", Self::Nightly => "Nightly" } }
+}
 const DOWNLOADS: &str = "https://github.com/massrider/modarr/releases/download/";
 /// The public half of the key that signs releases. Whoever has the other half decides what Modarr
 /// installs. Changing this means that copies already out there refuse every later update.
 pub const KEY: &str = "zbnrKo1yUHgEh6N5nBOR2g2ZpDT0j4QkFqaN+unY3FU=";
+/// Far larger than Modarr (7 MB) or its signature (under 100 bytes). Whatever GitHub sends is held in memory.
+const LARGEST_EXE: usize = 64 << 20;
+const LARGEST_SIGNATURE: usize = 4 << 10;
 /// Tells the new copy to wait for the old one to close.
 pub const WAIT: &str = "--updated";
 
@@ -25,10 +40,27 @@ fn number(version: &str) -> Option<[u32; 3]> {
     parts.try_into().ok()
 }
 
-/// The newest release, or None when `own` is not older.
+/// The newest stable release, or None when `own` is not older.
 pub async fn check(http: &Client, latest: &str, downloads: &str, own: &str) -> Outcome<Option<Release>> {
-    let (status, json) = answer(http.get(latest).header("User-Agent", "Modarr"), "GitHub").await?;
+    read(&ask(http, latest).await?, downloads, own)
+}
+
+/// The highest version of all releases, nightlies included, or None when `own` is not older.
+pub async fn check_nightly(http: &Client, all: &str, downloads: &str, own: &str) -> Outcome<Option<Release>> {
+    let json = ask(http, all).await?;
+    let list = json.as_array().ok_or_else(|| Failure::new("GitHub's list of versions made no sense."))?;
+    let tag = |r: &serde_json::Value| r["tag_name"].as_str().and_then(number);
+    let Some(newest) = list.iter().filter(|r| r["draft"] != true && tag(r).is_some()).max_by_key(|r| tag(r)) else { return Ok(None) };
+    read(newest, downloads, own)
+}
+
+async fn ask(http: &Client, url: &str) -> Outcome<serde_json::Value> {
+    let (status, json) = answer(http.get(url).header("User-Agent", "Modarr"), "GitHub").await?;
     if status != 200 { return Err(Failure::new(format!("GitHub could not say what the newest version is ({status})."))); }
+    Ok(json)
+}
+
+fn read(json: &serde_json::Value, downloads: &str, own: &str) -> Outcome<Option<Release>> {
     let odd = || Failure::new("GitHub's answer about the newest version made no sense.");
     let version = json["tag_name"].as_str().ok_or_else(odd)?.trim_start_matches('v').to_owned();
     if number(&version).ok_or_else(odd)? <= number(own).expect("our own version has three numbers") { return Ok(None); }
@@ -45,16 +77,24 @@ pub fn is_genuine(key: &str, version: &str, file: &[u8], signature: &str) -> boo
     let (Ok(key), Ok(signature)) = (STANDARD.decode(key), STANDARD.decode(signature.trim())) else { return false };
     UnparsedPublicKey::new(&ED25519, key).verify(format!("Modarr {version} {sha256}").as_bytes(), &signature).is_ok()
 }
-pub async fn check_github(http: Client) -> Outcome<Option<Release>> { check(&http, LATEST, DOWNLOADS, VERSION).await }
+pub async fn check_github(http: Client, channel: Channel) -> Outcome<Option<Release>> {
+    match channel { Channel::Stable => check(&http, LATEST, DOWNLOADS, VERSION).await, Channel::Nightly => check_nightly(&http, ALL, DOWNLOADS, VERSION).await }
+}
 
 /// Downloads the release and puts it where `exe` is. The old file stays beside it until the next start.
 pub async fn install(http: &Client, release: &Release, exe: &Path, key: &str) -> Outcome<()> {
     let lost = |e: reqwest::Error| Failure::new(format!("The download failed: {}", e.without_url()));
-    let get = async |url: &str| {
+    let get = async |url: &str, most: usize| {
         let request = http.get(url).header("User-Agent", "Modarr").timeout(Duration::from_secs(600));
-        request.send().await.and_then(reqwest::Response::error_for_status).map_err(lost)?.bytes().await.map_err(lost)
+        let mut response = request.send().await.and_then(reqwest::Response::error_for_status).map_err(lost)?;
+        let mut body = Vec::new();
+        while let Some(part) = response.chunk().await.map_err(lost)? {
+            if body.len() + part.len() > most { return Err(Failure::new("The download is too big to be Modarr, so it was thrown away.")); }
+            body.extend_from_slice(&part);
+        }
+        Ok(body)
     };
-    let (signature, file) = (get(&release.signature).await?, get(&release.url).await?);
+    let (signature, file) = (get(&release.signature, LARGEST_SIGNATURE).await?, get(&release.url, LARGEST_EXE).await?);
     if !is_genuine(key, &release.version, &file, &String::from_utf8_lossy(&signature)) {
         return Err(Failure::new("The download is damaged or did not come from Modarr's maker, so it was thrown away."));
     }
@@ -71,12 +111,6 @@ pub async fn install(http: &Client, release: &Release, exe: &Path, key: &str) ->
     Ok(())
 }
 
-/// Installs the release and starts it. The caller then closes this copy.
-pub async fn install_here(http: Client, release: Release) -> Outcome<()> {
-    let exe = install_quietly(http, release.clone()).await?;
-    start(&exe, &release.version)
-}
-
 /// Installs the release without starting it: it runs from the next start on. Returns where it is.
 pub async fn install_quietly(http: Client, release: Release) -> Outcome<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| Failure::new(format!("Could not find Modarr's own file: {e}")))?;
@@ -90,8 +124,10 @@ pub fn start(exe: &Path, version: &str) -> Outcome<()> {
         .map_err(|e| Failure::new(format!("Version {version} is in place, but did not start: {e} Close Modarr and open it again.")))
 }
 
-/// Removes what the last update left behind.
-pub fn tidy() { if let Ok(exe) = std::env::current_exe() { let _ = fs::remove_file(exe.with_extension("old")); } }
+/// Removes what the last update left behind. Called once this copy is the only one, so no update is under way.
+pub fn tidy() { if let Ok(exe) = std::env::current_exe() { tidy_at(&exe); } }
+/// The old copy, and a download that was cut off halfway.
+pub fn tidy_at(exe: &Path) { for end in ["old", "new"] { let _ = fs::remove_file(exe.with_extension(end)); } }
 
 #[cfg(test)]
 impl Release { pub fn test() -> Self { Self { version: "99.0.0".into(), url: String::new(), signature: String::new() } } }
@@ -112,7 +148,9 @@ mod tests {
     #[ignore = "uses the internet"]
     async fn real_github() {
         let http = crate::auth::client();
-        assert_eq!(check_github(http.clone()).await.unwrap(), None);
+        assert_eq!(check_github(http.clone(), Channel::Stable).await.unwrap(), None);
+        // Nightly sees the stable ones too, and the highest of all is never below this one.
+        assert!(check_nightly(&http, ALL, DOWNLOADS, "0.0.1").await.unwrap().is_some_and(|r| number(&r.version) >= number(VERSION)));
         let release = check(&http, LATEST, DOWNLOADS, "0.0.1").await.unwrap().unwrap();
         let exe = std::env::temp_dir().join(format!("modarr-real-{}.exe", std::process::id()));
         fs::write(&exe, "old").unwrap();

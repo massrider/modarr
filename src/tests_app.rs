@@ -253,11 +253,11 @@ fn the_first_open_starts_in_the_settings() {
 fn the_update_button_shows_only_when_there_is_something_to_get() {
     for mut a in everywhere() {
         let label = if a.look == Look::Minimal { "Update" } else { "Update to 99.0.0" };
-        let _ = a.update(Message::Newest(false, Err(Failure::new("offline"))));
+        let _ = a.update(Message::Newest(false, crate::update::Channel::Stable, Err(Failure::new("offline"))));
         assert!(screen(&a).find(label).is_err() && a.failed.is_empty(), "a check nobody asked for fails quietly");
-        let _ = a.update(Message::Newest(false, Ok(None)));
+        let _ = a.update(Message::Newest(false, crate::update::Channel::Stable, Ok(None)));
         assert!(screen(&a).find(label).is_err());
-        let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
+        let _ = a.update(Message::Newest(false, crate::update::Channel::Stable, Ok(Some(crate::update::Release::test()))));
         click(&mut a, label);
         assert!(screen(&a).find("Updating.").is_ok());
         let _ = a.update(Message::Updated(Err(Failure::new("The download failed."))));
@@ -281,7 +281,7 @@ fn look() {
         let mut a = app(Size::new(380.0, 500.0));
         let _ = a.update(Message::Look(look));
         select(&mut a, Platform::Twitch, "c");
-        let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
+        let _ = a.update(Message::Newest(false, crate::update::Channel::Stable, Ok(Some(crate::update::Release::test()))));
         let _ = a.update(Message::Find(String::new()));
         net(&mut a, Event::Status { platform: Platform::YouTube, state: State::Connecting, detail: "Trying again.".into() });
         save(&format!("{}-small", look.name()), &a);
@@ -308,7 +308,7 @@ fn a_restart_keeps_everything_that_was_entered() {
     assert_eq!((all(&a), a.has_google_secret()), (["host", "tid", "youtube.com/@host", "gid"].map(String::from), false));
     // Updating from the settings saves the secret too.
     let _ = a.update(Message::Edit(Field::GoogleSecret, "shh".into()));
-    let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
+    let _ = a.update(Message::Newest(false, crate::update::Channel::Stable, Ok(Some(crate::update::Release::test()))));
     let _ = a.update(Message::Update);
     let _ = a.update(Message::Open(Screen::Chat));
     vault.save("twitch", Some(&serde_json::to_string(&Tokens { access: "a".into(), refresh: "r".into(), account_id: "1".into(), account_name: "mod".into() }).unwrap())).unwrap();
@@ -369,7 +369,7 @@ fn a_ban_is_not_called_done_before_the_platform_says_so() {
     assert_eq!(a.said.0, "Banning pixelmoth");
     answer(&mut a, Err(Failure::new("No.")));
     assert_eq!(a.said.0, "");
-    for i in 0..5 { let _ = a.update(Message::Newest(true, Err(Failure::new(format!("other {i}"))))); }
+    for i in 0..5 { let _ = a.update(Message::Newest(true, crate::update::Channel::Stable, Err(Failure::new(format!("other {i}"))))); }
     let _ = a.update(Message::Act(ban()));
     answer(&mut a, Err(Failure::new("No.")));
     assert_eq!(a.failed.last().unwrap(), "pixelmoth was NOT banned. No.", "only the newest ones show, so a repeat must be one of them");
@@ -385,7 +385,7 @@ fn a_warning_does_not_move_the_chat() {
         net(&mut a, Event::Said(Chat { ts: now(), ..chat("last", Platform::Twitch, "find_me", "hello") }));
         let row = |a: &App| screen(a).find(iced::widget::Id::new("chat")).map(|t| { let b = t.bounds(); b.y + b.height }).unwrap();
         let before = row(&a);
-        let _ = a.update(Message::Newest(true, Err(Failure::new("GitHub could not be reached."))));
+        let _ = a.update(Message::Newest(true, crate::update::Channel::Stable, Err(Failure::new("GitHub could not be reached."))));
         net(&mut a, Event::Status { platform: Platform::YouTube, state: State::Connecting, detail: "Trying again.".into() });
         assert!((row(&a) - before).abs() < 0.01, "moved from {before} to {}", row(&a));
     }
@@ -492,7 +492,7 @@ fn everything_in_the_bar_fits_in_the_narrowest_window() {
         let [narrow, roomy] = [380.0, 800.0].map(|width| {
             let mut a = app(Size::new(width, 420.0));
             let _ = a.update(Message::Look(look));
-            let _ = a.update(Message::Newest(false, Ok(Some(crate::update::Release::test()))));
+            let _ = a.update(Message::Newest(false, crate::update::Channel::Stable, Ok(Some(crate::update::Release::test()))));
             screen(&a).find(label).unwrap().visible_bounds().unwrap().width
         });
         assert!((narrow - roomy).abs() < 0.01, "{label} is {narrow} wide instead of {roomy}");
@@ -642,8 +642,8 @@ fn second_tab(a: &mut App) {
     let _ = a.update(Message::Open(Screen::Chat));
 }
 fn for_twitch(a: &App, channel: &str) -> Source {
-    let Source::Twitch { run, .. } = a.source(Platform::Twitch) else { unreachable!() };
-    Source::Twitch { run, channel: channel.into() }
+    let _ = a;
+    Source::Twitch { channel: channel.into() }
 }
 
 #[test]
@@ -751,7 +751,7 @@ fn updates_install_by_themselves_only_when_asked_and_never_restart_alone() {
     let release = crate::update::Release::test();
     let mut a = open();
     assert!(!a.auto_update);
-    let _ = a.update(Message::Newest(false, Ok(Some(release.clone()))));
+    let _ = a.update(Message::Newest(false, crate::update::Channel::Stable, Ok(Some(release.clone()))));
     assert_eq!(a.update, crate::app::Update::Ready(release.clone()), "off: it only offers");
     click(&mut a, "Automatic");
     assert_eq!(a.update, crate::app::Update::Installing("99.0.0".into()), "turning it on installs what was waiting");
@@ -764,7 +764,7 @@ fn updates_install_by_themselves_only_when_asked_and_never_restart_alone() {
     drop(a);
     let mut a = open();
     assert!(a.auto_update, "kept");
-    let _ = a.update(Message::Newest(false, Ok(Some(release.clone()))));
+    let _ = a.update(Message::Newest(false, crate::update::Channel::Stable, Ok(Some(release.clone()))));
     let _ = a.update(Message::AutoInstalled(release.clone(), Err(Failure::new("The download failed."))));
     assert_eq!((a.update.clone(), a.failed.clone()), (crate::app::Update::Ready(release), vec!["Version 99.0.0 did NOT install by itself. The download failed.".to_owned()]));
     let _ = std::fs::remove_file(&path);
@@ -817,4 +817,19 @@ fn look_light() {
     a.screen = Screen::Settings;
     let _ = std::fs::remove_file("target/look-light-settings-tiny-skia.png");
     assert!(screen(&a).snapshot(&a.iced_theme).unwrap().matches_image("target/look-light-settings.png").unwrap());
+}
+
+/// Switching channel while a check is on its way: the answer for the old channel is dropped, never installed.
+#[test]
+fn a_check_for_the_old_update_channel_is_dropped_after_a_switch() {
+    use crate::{app::Update, update::{Channel, Release}};
+    let mut a = app(FULL);
+    let _ = a.update(Message::AutoUpdate(true));
+    let _ = a.update(Message::Channel(Channel::Nightly));
+    assert_eq!(a.update, Update::Looking);
+    let _ = a.update(Message::Channel(Channel::Stable));
+    let _ = a.update(Message::Newest(false, Channel::Nightly, Ok(Some(Release::test()))));
+    assert_eq!((a.update.clone(), a.channel), (Update::Looking, Channel::Stable), "not installed: it looks again, for Stable");
+    let _ = a.update(Message::Newest(false, Channel::Stable, Ok(None)));
+    assert_eq!(a.update, Update::Newest);
 }

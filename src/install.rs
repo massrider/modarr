@@ -97,6 +97,12 @@ fn list(exe: &Path) -> windows::core::Result<()> {
 }
 pub fn refresh() { if is_installed() && let Ok(exe) = std::env::current_exe() { let _ = list(&exe); } }
 
+/// A message on its own, for when Modarr cannot start.
+pub fn tell(words: &str) {
+    // SAFETY: both texts outlive the call.
+    unsafe { MessageBoxW(None, &HSTRING::from(words), w!("Modarr"), MB_ICONINFORMATION) };
+}
+
 fn ask(words: &str, style: MESSAGEBOX_STYLE) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT {
     // SAFETY: both texts outlive the call.
     unsafe { MessageBoxW(None, &HSTRING::from(words), w!("Uninstall Modarr"), style) }
