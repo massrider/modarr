@@ -52,11 +52,13 @@ pub enum Message {
     Edit(Field, String), Connect(Platform), SignIn(Platform), Code(Outcome<Code>), SignedIn(Platform, Outcome<String>), SignOut(Platform), SignedOut(Platform, Outcome<()>),
     /// True when someone asked. A check that runs by itself fails quietly.
     LookForUpdate(bool), Newest(bool, Outcome<Option<Release>>), Update, Updated(Outcome<()>),
+    /// Whether updates install by themselves. One that did is used from the next start, or after Restart.
+    AutoUpdate(bool), AutoInstalled(Release, Outcome<std::path::PathBuf>), Restart,
     Install, Installed(Outcome<()>),
     /// A theme by its name.
     Skin(String), ImportSkin, Imported(Outcome<Option<Vec<u8>>>), RemoveSkin, SaveSkin, SavedSkin(Outcome<bool>),
-    /// Chat tabs, by their place in the bar. The menu is the one with Channels… and Close tab.
-    OpenTab(usize), AddTab, CloseTab(usize), TabMenu(usize),
+    /// Chat tabs, by their place in the bar. TabChannels opens the settings for its channels.
+    OpenTab(usize), AddTab, CloseTab(usize), TabChannels(usize),
 }
 
 /// Which connection an event came from. A replaced one can still have events on the way, and they must be dropped.
@@ -68,7 +70,9 @@ pub enum Source {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Update { Unknown, Looking, Newest, Ready(Release), Installing(String) }
+pub enum Update { Unknown, Looking, Newest, Ready(Release), Installing(String),
+    /// Put in place by itself, and used from the next start.
+    Installed { version: String, exe: std::path::PathBuf } }
 
 /// One platform in one tab, as the screens see it.
 pub struct Link {
@@ -144,8 +148,6 @@ pub struct App {
     pub tabs: Vec<ChatTab>,
     /// The tab on screen, by its place in the bar.
     pub open: usize,
-    /// The tab whose menu is showing.
-    pub menu: Option<usize>,
     next_tab: u64,
     /// Goes up whenever the Twitch channels of any tab change: they all share one connection.
     twitch_run: u64,
@@ -177,6 +179,8 @@ pub struct App {
     pub fields: Fields,
     pub units: u32,
     pub update: Update,
+    /// Updates install by themselves, without restarting. Off unless the person turns it on.
+    pub auto_update: bool,
     /// Running from wherever it was downloaded to, and not yet an app that Windows knows.
     pub can_install: bool,
     pub icon: iced::widget::image::Handle,
@@ -225,6 +229,7 @@ impl App {
         let quota: Value = store.get("youtube.quota").and_then(|q| serde_json::from_str(&q).ok()).unwrap_or_default();
         let units = if quota["day"] == youtube::quota_day() { quota["used"].as_u64().unwrap_or(0) as u32 } else { 0 };
         let first = store.get("opened").is_none();
+        let auto_update = store.get("autoUpdate").as_deref() == Some("1");
         let look = Look::ALL.into_iter().find(|l| store.get("theme").as_deref() == Some(l.name())).unwrap_or(Look::Minimal);
         let motion = Motion::ALL.into_iter().find(|m| store.get("emotes").as_deref() == Some(m.name())).unwrap_or(Motion::Moving);
         // Each is kept as the file it came from, and checked again here like any file.
@@ -232,11 +237,11 @@ impl App {
         let skins: Vec<Skin> = files.iter().filter_map(|f| Skin::read(f.as_bytes()).ok()).collect();
         let skin = store.get("colors").and_then(|name| skins.iter().find(|s| s.name == name).cloned()).unwrap_or_else(Skin::built_in);
         let mut app = Self {
-            next_tab: tabs.len() as u64, tabs, open, menu: None, twitch_run: 0, accounts,
+            next_tab: tabs.len() as u64, tabs, open, twitch_run: 0, accounts,
             store, vault, twitch_auth, youtube_auth, pointing: false, selected: None,
             person: Person::default(), tab: Tab::Messages, note: String::new(), hold: None, pinned: false, size: FULL,
             screen: if first { Screen::Settings } else { Screen::Chat }, look, skin_note: note(&skin), iced_theme: skin.iced(), skin, skins, emotes: Emotes::new(motion), find: None, draft: String::new(),
-            said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, can_install: can_install(),
+            said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, auto_update, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
         };
         for i in 0..app.tabs.len() { for platform in Platform::ALL { app.connect(i, platform); } }
@@ -651,6 +656,12 @@ impl App {
         }
     }
 
+    /// Puts a release in place without restarting. It is used from the next start.
+    fn install_quietly(&mut self, release: Release) -> Task<Message> {
+        self.update = Update::Installing(release.version.clone());
+        Task::perform(update::install_quietly(self.twitch_auth.http.clone(), release.clone()), move |r| Message::AutoInstalled(release.clone(), r))
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         // Without new messages there are no new emotes to know, so this needs no timer.
         let lists_may_be_due = matches!(message, Message::Net(..) | Message::Motion(_));
@@ -673,8 +684,7 @@ impl App {
             Message::Point(on) => { self.pointing = on; self.release(); }
             Message::Escape => {
                 self.hold = None;
-                if self.menu.is_some() { self.menu = None; }
-                else if self.screen == Screen::Settings && !self.is_first_open() { self.leave_connections(); }
+                if self.screen == Screen::Settings && !self.is_first_open() { self.leave_connections(); }
                 else if self.find.is_some() { self.find = None; }
                 else { self.selected = None; self.refresh_person(); self.release(); }
             }
@@ -708,13 +718,12 @@ impl App {
             }
             Message::Find(text) => self.find = Some(text),
             Message::Open(Screen::Chat) => self.leave_connections(),
-            Message::Open(screen) => { self.menu = None; self.screen = screen; }
-            Message::OpenTab(i) => { self.menu = None; self.switch(i); }
-            Message::TabMenu(i) => { self.menu = if self.menu == Some(i) { None } else { self.switch(i); Some(i) }; }
-            Message::CloseTab(i) => { self.menu = None; self.close(i); }
+            Message::Open(screen) => self.screen = screen,
+            Message::OpenTab(i) => self.switch(i),
+            Message::TabChannels(i) => { self.switch(i); self.screen = Screen::Settings; }
+            Message::CloseTab(i) => self.close(i),
             // Empty, with the settings open to give it channels.
             Message::AddTab => {
-                self.menu = None;
                 self.tabs.push(ChatTab::new(self.next_tab, Default::default()));
                 self.next_tab += 1;
                 self.switch(self.tabs.len() - 1);
@@ -802,11 +811,28 @@ impl App {
                 self.connect_all(p);
             }
             Message::LookForUpdate(asked) => {
-                if matches!(self.update, Update::Looking | Update::Ready(_) | Update::Installing(_)) { return Task::none(); }
+                if matches!(self.update, Update::Looking | Update::Ready(_) | Update::Installing(_) | Update::Installed { .. }) { return Task::none(); }
                 self.update = Update::Looking;
                 return Task::perform(update::check_github(self.twitch_auth.http.clone()), move |r| Message::Newest(asked, r));
             }
+            Message::Newest(_, Ok(Some(release))) if self.auto_update => return self.install_quietly(release),
             Message::Newest(_, Ok(found)) => self.update = found.map_or(Update::Newest, Update::Ready),
+            Message::AutoInstalled(release, Ok(exe)) => {
+                self.say(format!("Version {} is installed. It starts the next time Modarr opens.", release.version));
+                self.update = Update::Installed { version: release.version, exe };
+            }
+            // Said once. The button to try it by hand comes back.
+            Message::AutoInstalled(release, Err(e)) => { self.warn(format!("Version {} did NOT install by itself. {e}", release.version)); self.update = Update::Ready(release); }
+            Message::AutoUpdate(on) => {
+                self.auto_update = on;
+                let saved = self.store.set("autoUpdate", if on { "1" } else { "0" });
+                self.kept(saved);
+                if on && let Update::Ready(release) = self.update.clone() { return self.install_quietly(release); }
+            }
+            Message::Restart => if let Update::Installed { version, exe } = self.update.clone() {
+                if let Err(e) = self.use_typed() { self.warn(e.message); return Task::none(); }
+                match update::start(&exe, &version) { Ok(()) => return iced::exit(), Err(e) => self.warn(e.message) }
+            },
             Message::Newest(asked, Err(e)) => { self.update = Update::Unknown; if asked { self.warn(e.message); } }
             Message::Update => if let Update::Ready(release) = &self.update {
                 let release = release.clone();

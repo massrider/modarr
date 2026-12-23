@@ -40,6 +40,7 @@ fn bar(app: &App) -> El<'_> {
     match &app.update {
         Update::Ready(_) => top = top.push(button(text("Update").font(BOLD).size(SIZE)).padding(pad).style(primary).on_press(Message::Update)),
         Update::Installing(_) => top = top.push(text("Updating.").size(SIZE).color(pal().muted)),
+        Update::Installed { .. } => top = top.push(flat("Restart", Message::Restart)),
         _ => {}
     }
     let (size, resize) = if small { ("Full", FULL) } else { ("Small", SMALL) };
@@ -54,7 +55,6 @@ fn bar(app: &App) -> El<'_> {
     }
     platforms = platforms.push(space().width(Fill)).push(flat("Find", Message::ToggleFind));
     column![container(top).padding([2, 4]).width(Fill).style(|_| container::background(pal().panel))]
-        .push(crate::view::tab_menu(app, SIZE, [4, 8]))
         .push(container(platforms).width(Fill).style(|_| container::background(pal().panel))).into()
 }
 

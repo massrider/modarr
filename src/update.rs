@@ -6,7 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Client;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::{Path, PathBuf}, time::Duration};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LATEST: &str = "https://api.github.com/repos/massrider/modarr/releases/latest";
@@ -73,10 +73,21 @@ pub async fn install(http: &Client, release: &Release, exe: &Path, key: &str) ->
 
 /// Installs the release and starts it. The caller then closes this copy.
 pub async fn install_here(http: Client, release: Release) -> Outcome<()> {
+    let exe = install_quietly(http, release.clone()).await?;
+    start(&exe, &release.version)
+}
+
+/// Installs the release without starting it: it runs from the next start on. Returns where it is.
+pub async fn install_quietly(http: Client, release: Release) -> Outcome<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| Failure::new(format!("Could not find Modarr's own file: {e}")))?;
     install(&http, &release, &exe, KEY).await?;
-    std::process::Command::new(&exe).arg(WAIT).spawn().map(drop)
-        .map_err(|e| Failure::new(format!("Version {} is in place, but did not start: {e} Close Modarr and open it again.", release.version)))
+    Ok(exe)
+}
+
+/// Starts the copy that was put in place. The caller then closes this one.
+pub fn start(exe: &Path, version: &str) -> Outcome<()> {
+    std::process::Command::new(exe).arg(WAIT).spawn().map(drop)
+        .map_err(|e| Failure::new(format!("Version {version} is in place, but did not start: {e} Close Modarr and open it again.")))
 }
 
 /// Removes what the last update left behind.

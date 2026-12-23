@@ -681,17 +681,16 @@ fn a_channel_opens_in_one_tab_only() {
 fn closing_a_tab_stops_its_chat_and_keeps_the_others() {
     let mut a = app(FULL);
     second_tab(&mut a);
-    let old = for_twitch(&a, "other");
-    // Only one tab: nothing to close it with.
-    click(&mut a, "…");
-    assert!(screen(&a).find("Close tab").is_ok());
-    click(&mut a, "Close tab");
-    assert_eq!((a.tabs.len(), a.open, a.menu), (1, 0, None));
+    let old = for_twitch(&a, "host");
+    // The first × is the first tab's, which is not the open one: the press must not open it as well.
+    click(&mut a, "×");
+    assert_eq!((a.tabs.len(), a.open, a.current().name().as_str(), a.screen), (1, 0, "other", Screen::Chat));
     let _ = a.update(Message::Net(old, Event::Said(chat("late", Platform::Twitch, "visitor", "too late"))));
-    assert!(a.tabs.iter().all(|t| t.chat.iter().all(|c| c.id != "late")));
-    assert_eq!(a.current().chat.len(), 7);
-    click(&mut a, "…");
-    assert!(screen(&a).find("Close tab").is_err(), "the last tab stays");
+    assert!(a.current().chat.iter().all(|c| c.id != "late"));
+    assert!(screen(&a).find("×").is_err(), "the last tab stays");
+    // Clicking the open tab opens its channels.
+    click(&mut a, "other");
+    assert_eq!(a.screen, Screen::Settings);
 }
 
 /// 0.7.0 kept one pair of channels. It must still find them after going back to it.
@@ -716,7 +715,7 @@ fn tabs_come_back_after_a_restart_and_the_first_stays_where_0_7_0_looks() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// Writes pictures of the tab bar to look at: news in a tab behind, then its menu open.
+/// Writes pictures of the tab bar to look at: news in a tab behind, then that tab open.
 #[test]
 #[ignore = "makes pictures to look at"]
 fn look_tabs() {
@@ -729,11 +728,38 @@ fn look_tabs() {
         let _ = a.update(Message::Open(Screen::Chat));
         let _ = a.update(Message::OpenTab(0));
         let _ = a.update(Message::Net(for_twitch(&a, "other"), Event::Said(chat("o1", Platform::Twitch, "visitor", "hello other"))));
-        for menu in [false, true] {
-            if menu { let _ = a.update(Message::TabMenu(0)); }
-            let name = format!("target/look-tabs-{}-{}-{menu}", look.name(), size.width);
+        for switched in [false, true] {
+            if switched { let _ = a.update(Message::OpenTab(1)); }
+            let name = format!("target/look-tabs-{}-{}-{switched}", look.name(), size.width);
             let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
             assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("{name}.png")).unwrap());
         }
     }
+}
+
+/// Off unless turned on. On, an update goes in place quietly and is used from the next start: a stream is never cut off.
+#[test]
+fn updates_install_by_themselves_only_when_asked_and_never_restart_alone() {
+    let path = std::env::temp_dir().join(format!("modarr-auto-{}.db", std::process::id()));
+    let open = || { let mut a = App::new(Store::open(&path).unwrap(), Arc::new(MemoryVault::default()), None); a.screen = Screen::Settings; a.size = Size::new(1240.0, 2400.0); a };
+    let release = crate::update::Release::test();
+    let mut a = open();
+    assert!(!a.auto_update);
+    let _ = a.update(Message::Newest(false, Ok(Some(release.clone()))));
+    assert_eq!(a.update, crate::app::Update::Ready(release.clone()), "off: it only offers");
+    click(&mut a, "Automatic");
+    assert_eq!(a.update, crate::app::Update::Installing("99.0.0".into()), "turning it on installs what was waiting");
+    let exe = std::path::PathBuf::from("C:/Modarr/Modarr.exe");
+    let _ = a.update(Message::AutoInstalled(release.clone(), Ok(exe.clone())));
+    assert_eq!(a.update, crate::app::Update::Installed { version: "99.0.0".into(), exe });
+    assert!(screen(&a).find("Restart for 99.0.0").is_ok());
+    let _ = a.update(Message::LookForUpdate(false));
+    assert!(matches!(a.update, crate::app::Update::Installed { .. }), "nothing to look for until the restart");
+    drop(a);
+    let mut a = open();
+    assert!(a.auto_update, "kept");
+    let _ = a.update(Message::Newest(false, Ok(Some(release.clone()))));
+    let _ = a.update(Message::AutoInstalled(release.clone(), Err(Failure::new("The download failed."))));
+    assert_eq!((a.update.clone(), a.failed.clone()), (crate::app::Update::Ready(release), vec!["Version 99.0.0 did NOT install by itself. The download failed.".to_owned()]));
+    let _ = std::fs::remove_file(&path);
 }

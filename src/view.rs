@@ -41,27 +41,21 @@ fn chat_screen(app: &App) -> El<'_> {
 
 /// The tabs: one button for each group of channels, and + for a new one. A dot marks one with new messages.
 /// They go first on the top row: the Twitch and YouTube row under them is the open tab's.
+/// Clicking the open tab, or right-clicking any, opens its channels. × closes it; the last one stays.
 pub fn tabs(app: &App, size: u32, pad: [u16; 2]) -> El<'_> {
     let mut all = Row::new().spacing(2).align_y(Center);
+    let closable = app.tabs.len() > 1;
     for (i, tab) in app.tabs.iter().enumerate() {
         let open = i == app.open;
         let mut label = row![].spacing(6).align_y(Center);
         if tab.unread { label = label.push(container(space().width(7).height(7)).style(|_| container::background(pal().accent).border(Border { radius: 3.5.into(), ..Border::default() }))); }
         label = label.push(text(tab.name()).size(size).font(if open { BOLD } else { REGULAR }));
-        let pick = button(label).padding(pad).style(segment(open)).on_press(if open { Message::TabMenu(i) } else { Message::OpenTab(i) });
-        all = all.push(mouse_area(pick).on_right_press(Message::TabMenu(i)));
-        if open { all = all.push(button(text("…").size(size)).padding(pad).style(bare).on_press(Message::TabMenu(i))); }
+        if closable { label = label.push(button(text("×").size(size).color(pal().muted)).padding([0, 2]).style(bare).on_press(Message::CloseTab(i))); }
+        let pick = button(label).padding(pad).style(segment(open)).on_press(if open { Message::TabChannels(i) } else { Message::OpenTab(i) });
+        all = all.push(mouse_area(pick).on_right_press(Message::TabChannels(i)));
     }
     all = all.push(button(text("+").font(BOLD).size(size)).padding(pad).style(bare).on_press(Message::AddTab));
     container(all.wrap()).width(Fill).into()
-}
-
-/// The open tab's menu, under the top row.
-pub fn tab_menu(app: &App, size: u32, pad: [u16; 2]) -> Option<El<'_>> {
-    let i = app.menu?;
-    let mut menu = row![button(text("Channels…").size(size)).padding(pad).style(bare).on_press(Message::Open(Screen::Settings))].spacing(8).align_y(Center);
-    if app.tabs.len() > 1 { menu = menu.push(button(text("Close tab").size(size)).padding(pad).style(bare).on_press(Message::CloseTab(i))); }
-    Some(container(menu).padding([0, 6]).width(Fill).style(|_| container::background(pal().panel)).into())
 }
 
 fn header(app: &App) -> El<'_> {
@@ -89,11 +83,10 @@ fn header(app: &App) -> El<'_> {
     }
     let pad = if small { [8, 10] } else { [10, 16] };
     column![container(top).padding(pad).width(Fill).style(|_| container::background(pal().panel))]
-        .push(tab_menu(app, 15, [7, 12]))
         .push(container(platforms).padding(Padding::from(pad).top(0)).width(Fill).style(|_| container::background(pal().panel))).into()
 }
 
-fn has_update(app: &App) -> bool { matches!(app.update, Update::Ready(_) | Update::Installing(_)) }
+fn has_update(app: &App) -> bool { matches!(app.update, Update::Ready(_) | Update::Installing(_) | Update::Installed { .. }) }
 
 /// The button when there is something to get, or what is going on.
 fn update(app: &App) -> El<'_> {
@@ -103,6 +96,7 @@ fn update(app: &App) -> El<'_> {
         Update::Looking => quiet("Checking.".into()),
         Update::Newest => quiet("This is the newest version.".into()),
         Update::Installing(_) => quiet("Updating.".into()),
+        Update::Installed { version, .. } => tool_owned(format!("Restart for {version}"), Message::Restart),
         Update::Ready(new) => {
             button(text(format!("Update to {}", new.version)).font(BOLD).size(15)).padding([8, 12]).style(primary).on_press(Message::Update).into()
         }
@@ -351,10 +345,12 @@ fn settings(app: &App) -> El<'_> {
     ].spacing(8);
     let twitch = section(app, Platform::Twitch, "Channel name", Field::TwitchChannel, app.typed(Platform::Twitch), if app.account(Platform::Twitch).name.is_some() { String::new() } else { "Sign in to read and moderate Twitch chat.".into() });
     let rule = || container(space().width(Fill).height(1)).style(|_| container::background(pal().border));
+    let updates = choice("Updates", "Automatic ones install while Modarr runs and start the next time it opens, so a stream is never cut off. Every update is checked for Modarr's signature first.".into(), pal().muted,
+        [("Ask first", !app.auto_update, Message::AutoUpdate(false)), ("Automatic", app.auto_update, Message::AutoUpdate(true))]);
     let about = row![text(format!("Modarr {VERSION}")).color(pal().muted), space().width(Fill), update(app)].align_y(Center);
     // The channel boxes are the open tab's.
     let which = (app.tabs.len() > 1).then(|| text(format!("Channels of tab {} of {}: {}", app.open + 1, app.tabs.len(), app.current().name())).font(BOLD));
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(updates).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 
@@ -412,6 +408,7 @@ fn input<'a>(hint: &str, value: &str) -> text_input::TextInput<'a, Message> {
         border: Border { color: if matches!(status, text_input::Status::Focused { .. }) { pal().accent } else { pal().line }, width: 1.0, radius: 6.into() },
     })
 }
+fn tool_owned<'a>(label: String, message: Message) -> El<'a> { button(text(label).size(15)).padding([8, 12]).style(control).on_press(message).into() }
 fn tool<'a>(label: &'a str, message: Message) -> El<'a> { button(text(label).size(15)).padding([8, 12]).style(control).on_press(message).into() }
 
 fn control(_: &Theme, status: button::Status) -> button::Style {
