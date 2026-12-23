@@ -1,6 +1,7 @@
 //! Tests that click through the real screens. Nothing here reaches a platform.
 use crate::app::{App, FULL, Field, HOLD, Look, Message, SMALL, Screen, Tab};
 use crate::auth::{MemoryVault, Tokens, Vault};
+use crate::emotes::{Arrived, Motion, tests::{listed, seven_list}};
 use crate::model::{Action, Chat, Event, Failure, Platform, State};
 use crate::store::{Room, Store, now};
 use crate::view::{REGULAR, view};
@@ -35,7 +36,7 @@ fn everywhere() -> impl Iterator<Item = App> {
     Look::ALL.into_iter().flat_map(|look| [SMALL, FULL].map(|size| { let mut a = app(size); let _ = a.update(Message::Look(look)); a }))
 }
 fn net(a: &mut App, event: Event) {
-    let platform = match &event { Event::Said(c) => c.platform, Event::Deleted { platform, .. } | Event::UserCleared { platform, .. } | Event::Status { platform, .. } | Event::ChatCleared(platform) => *platform, Event::Spent(_) => Platform::YouTube };
+    let platform = match &event { Event::Said(c) => c.platform, Event::Deleted { platform, .. } | Event::UserCleared { platform, .. } | Event::Status { platform, .. } | Event::Channel { platform, .. } | Event::ChatCleared(platform) => *platform, Event::Spent(_) => Platform::YouTube };
     let run = a.link(platform).run;
     let _ = a.update(Message::Net((platform, run), event));
 }
@@ -488,5 +489,66 @@ fn everything_in_the_bar_fits_in_the_narrowest_window() {
             screen(&a).find(label).unwrap().visible_bounds().unwrap().width
         });
         assert!((narrow - roomy).abs() < 0.01, "{label} is {narrow} wide instead of {roomy}");
+    }
+}
+
+/// Gives the Twitch channel two emotes, one of them on top of another.
+fn with_emotes(a: &mut App) {
+    net(a, Event::Channel { platform: Platform::Twitch, id: "1".into() });
+    let list = listed(&seven_list(&[("Wide", 96, false), ("Snow", 32, true)]));
+    let _ = a.update(Message::Emotes(Arrived::List { of: Some((Platform::Twitch, "1".into())), list }));
+}
+
+#[test]
+fn a_new_list_waits_while_the_chat_holds_still() {
+    for mut a in everywhere() {
+        net(&mut a, Event::Said(chat("h", Platform::Twitch, "new", "so Wide Snow")));
+        let _ = a.update(Message::Point(true));
+        with_emotes(&mut a);
+        assert_eq!(a.emotes.pieces(Platform::Twitch, "so Wide Snow").len(), 1);
+        let _ = a.update(Message::Point(false));
+        assert_eq!(a.emotes.pieces(Platform::Twitch, "so Wide Snow").len(), 2);
+        let _ = screen(&a);
+    }
+}
+
+#[test]
+fn emotes_can_stand_still_or_be_words_and_that_is_remembered() {
+    let path = std::env::temp_dir().join(format!("modarr-emotes-{}.db", std::process::id()));
+    let open = || { let mut a = App::new(Store::open(&path).unwrap(), Arc::new(MemoryVault::default()), None); let _ = a.update(Message::Resized(FULL)); a };
+    assert_eq!(open().emotes.motion, Motion::Moving);
+    for (label, motion) in [("Still", Motion::Still), ("Moving", Motion::Moving), ("Off", Motion::Off)] {
+        click(&mut open(), label);
+        assert_eq!(open().emotes.motion, motion);
+    }
+    let mut a = open();
+    with_emotes(&mut a);
+    assert_eq!(a.emotes.pieces(Platform::Twitch, "so Wide").len(), 1);
+    for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
+}
+
+/// Draws the chat with real emotes to target/look-emotes-*.png. Run with: ./check.sh test look_emotes -- --ignored
+#[tokio::test]
+#[ignore = "uses the internet and writes images to look at"]
+async fn look_emotes() {
+    use crate::emotes::{SITES, fetch, load};
+    let http = crate::auth::client();
+    let list = load(http.clone(), SITES.map(Into::into), None).await;
+    for (look, size) in [(Look::Minimal, Size::new(900.0, 460.0)), (Look::Minimal, Size::new(380.0, 560.0)), (Look::Classic, Size::new(1180.0, 640.0))] {
+        let mut a = app(size);
+        let _ = a.update(Message::Look(look));
+        net(&mut a, Event::Channel { platform: Platform::Twitch, id: "1".into() });
+        let _ = a.update(Message::Emotes(Arrived::List { of: None, list: list.clone() }));
+        for (n, (p, user, text)) in [(Platform::Twitch, "pixelmoth", "that jump AngelThump so close"), (Platform::Twitch, "tofu_knight", "PETPET FeelsBirthdayMan SnowTime happy birthday KKona PETPET"), (Platform::YouTube, "سارة", "مرحبا KKona من دبي"),
+            (Platform::Twitch, "gearbox_gail", "KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona KKona"), (Platform::YouTube, "Leo Fontaine", "no emotes here, just words"), (Platform::Twitch, "cheap_viewz_4u", "buy viewers KKona at viewz dot example")].into_iter().enumerate() {
+            net(&mut a, Event::Said(Chat { ts: now() + n as i64, ..chat(&format!("p{n}"), p, user, text) }));
+        }
+        // The pictures here have twice as many pixels as the window has points.
+        a.emotes.rescale(2.0);
+        for wanted in a.emotes.wanted(a.chat.iter()) { let _ = a.update(Message::Emotes(fetch(http.clone(), wanted).await)); }
+        net(&mut a, Event::Deleted { platform: Platform::Twitch, id: "p5".into() });
+        let name = format!("target/look-emotes-{}-{}", look.name(), size.width);
+        let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
+        assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("{name}.png")).unwrap());
     }
 }

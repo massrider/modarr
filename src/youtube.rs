@@ -128,12 +128,20 @@ impl YouTube {
         response.text().await.map_err(lost)
     }
 
-    /// The video ID of what is live right now, if anything is.
-    async fn find_live(&self) -> Outcome<Option<String>> {
-        let channel = match &self.source { Source::Video(id) => return Ok(Some(id.clone())), Source::Channel(c) => c };
+    /// The video ID of what is live right now, if anything is, and the ID of the channel.
+    async fn find_live(&self) -> Outcome<Option<(String, Option<String>)>> {
+        let owner = |html: &str| between(html, r#""externalChannelId":""#, "\"").map(Into::into);
+        let channel = match &self.source {
+            // Only the emotes need the channel, so the chat goes on without it.
+            Source::Video(id) => {
+                let html = self.page(self.auth.http.get(format!("{}/watch", self.site)).query(&[("v", id)])).await.unwrap_or_default();
+                return Ok(Some((id.clone(), owner(&html))));
+            }
+            Source::Channel(c) => c,
+        };
         let html = self.page(self.auth.http.get(format!("{}/{channel}/live", self.site))).await?;
         let id = between(&html, r#"<link rel="canonical" href="https://www.youtube.com/watch?v="#, "\"");
-        Ok(id.filter(|_| html.contains(r#""isLiveNow":true"#)).map(Into::into))
+        Ok(id.filter(|_| html.contains(r#""isLiveNow":true"#)).map(|id| (id.into(), owner(&html))))
     }
 
     /// None when the stream has no running chat.
@@ -195,7 +203,8 @@ impl YouTube {
     /// False when nothing is live.
     async fn step(&self, place: &mut Option<Place>, out: &mut Sender<Event>) -> Outcome<bool> {
         if place.is_none() {
-            let Some(video) = self.find_live().await? else { return Ok(false) };
+            let Some((video, owner)) = self.find_live().await? else { return Ok(false) };
+            if let Some(id) = owner { let _ = out.send(Event::Channel { platform: Platform::YouTube, id }).await; }
             let Some(found) = self.open(&video).await? else { return Ok(false) };
             *place = Some(found);
             let is_new = { let mut w = self.watching.lock().unwrap(); let new = w.video.as_ref() != Some(&video); if new { *w = Watching { video: Some(video), ..Watching::default() }; } new };

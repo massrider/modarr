@@ -42,6 +42,8 @@ pub enum Event {
     UserCleared { platform: Platform, user_id: String },
     ChatCleared(Platform),
     Status { platform: Platform, state: State, detail: String },
+    /// The platform's own ID for the channel, which the emote services know it by.
+    Channel { platform: Platform, id: String },
     /// YouTube units used outside a mod action.
     Spent(u32),
 }

@@ -1,9 +1,9 @@
 //! The Minimal look, laid out like Chatterino: one thin bar, the chat, and a line to type in.
 use crate::app::{App, FULL, Message, SMALL, Screen, Update};
 use crate::model::{Chat, Platform};
-use crate::view::{ACCENT, BOLD, EDGE, El, LTR, MUTED, PANEL, RAISED, TEXT, action, ban, bare, clock, delete, dot, failed, list, message, news, person, primary, segment, short, timeout, tint, trouble};
-use iced::widget::{button, column, container, rich_text, row, space, span, stack, text, text_input};
-use iced::{Border, Center, Color, Fill, Padding, Theme, color};
+use crate::view::{ACCENT, BOLD, EDGE, El, LTR, MUTED, PANEL, RAISED, TEXT, action, ban, bare, clock, delete, dot, failed, list, message, news, person, primary, said, segment, short, timeout, tint, trouble};
+use iced::widget::{button, column, container, row, space, span, stack, text, text_input};
+use iced::{Border, Center, Color, Fill, Padding, color};
 
 const SIZE: u32 = 14;
 const SMALLER: u32 = 12;
@@ -53,12 +53,11 @@ fn bar(app: &App) -> El<'_> {
 fn line<'a>(app: &'a App, c: &'a Chat) -> El<'a> {
     let open = app.selected.as_ref().is_some_and(|s| (s.platform, &s.id) == (c.platform, &c.id));
     let from = match c.platform { _ if !app.has_both() => "", p => short(p) };
-    let words = rich_text::<(), Message, Theme, iced::Renderer>([
+    let words = said(app, c, vec![
         span(format!("{LTR}{} ", clock(c.ts))).size(SMALLER).color(MUTED),
         span(from).size(SMALLER).font(BOLD).color(tint(c.platform)), span(if from.is_empty() { "" } else { " " }),
         span(&*c.user_name).font(BOLD).color(name_color(c)), span(format!(": {LTR}")),
-        span(&*c.text).color(if c.deleted { MUTED } else { TEXT }).strikethrough(c.deleted),
-    ]).size(SIZE).width(Fill);
+    ], SIZE as f32);
     let line = button(words).width(Fill).padding([3, 8]).style(message(open)).on_press(Message::Select((c.platform, c.id.clone())));
     if !(open && app.is_small()) { return line.into(); }
     let tools = row![delete(c), action("10 min", timeout(c, 600)), container(ban(app)).width(Fill)].spacing(6);

@@ -63,7 +63,7 @@ impl Twitch {
         match self.run(out, tries).await { Ok(never) => match never {}, Err(failure) => failure }
     }
     async fn run(&self, out: &mut Sender<Event>, tries: &mut u32) -> Outcome<std::convert::Infallible> {
-        self.broadcaster().await?;
+        let _ = out.send(Event::Channel { platform: Platform::Twitch, id: self.broadcaster().await?.into() }).await;
         let (mut socket, session, mut silence) = hello(&self.socket).await?;
         self.subscribe(&session).await?;
         *tries = 0;

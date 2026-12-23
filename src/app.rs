@@ -1,5 +1,6 @@
 //! What the app knows, and what happens when something changes.
 use crate::auth::{Auth, Vault};
+use crate::emotes::{self, Arrived, Emotes, Motion};
 use crate::model::{Action, Chat, Event, Failure, Outcome, Platform, State};
 use crate::signin::{self, Code};
 use crate::store::{Logged, Note, Room, Store, now};
@@ -45,6 +46,7 @@ pub enum Message {
     Point(bool), Select(Key), HoldStart, HoldEnd,
     Act(Action), Acted { room: Room, action: Action, struck: Vec<Key>, result: Outcome<Option<String>> },
     TogglePin, ToggleShow(Platform), ToggleFind, Find(String), Resize(Size), Open(Screen), Look(Look),
+    Motion(Motion), Emotes(Arrived), Opened(window::Id), Scale(f32),
     ToggleTarget(Platform), Draft(String), Send, Sent { platform: Platform, text: String, result: Outcome<()> },
     Tab(Tab), NoteDraft(String), SaveNote, DeleteNote(i64),
     Edit(Field, String), Connect(Platform), SignIn(Platform), Code(Outcome<Code>), SignedIn(Platform, Outcome<String>), SignOut(Platform), SignedOut(Platform, Outcome<()>),
@@ -99,6 +101,7 @@ pub struct App {
     pub size: Size,
     pub screen: Screen,
     pub look: Look,
+    pub emotes: Emotes,
     pub find: Option<String>,
     pub draft: String,
     /// The last thing that happened, and whether it needs attention.
@@ -139,13 +142,14 @@ impl App {
         let units = if quota["day"] == youtube::quota_day() { quota["used"].as_u64().unwrap_or(0) as u32 } else { 0 };
         let first = store.get("opened").is_none();
         let look = Look::ALL.into_iter().find(|l| store.get("theme").as_deref() == Some(l.name())).unwrap_or(Look::Minimal);
+        let motion = Motion::ALL.into_iter().find(|m| store.get("emotes").as_deref() == Some(m.name())).unwrap_or(Motion::Moving);
         let mut app = Self {
             links: [link(Platform::Twitch), link(Platform::YouTube)], chat: Vec::new(),
             rooms: Platform::ALL.map(|platform| Room { platform, channel: String::new() }),
             connected: Default::default(),
             store, vault, twitch_auth, youtube_auth, twitch: None, youtube: None, waiting: Vec::new(), pointing: false, selected: None,
             person: Person::default(), tab: Tab::Messages, note: String::new(), hold: None, pinned: false, size: FULL,
-            screen: if first { Screen::Settings } else { Screen::Chat }, look, find: None, draft: String::new(),
+            screen: if first { Screen::Settings } else { Screen::Chat }, look, emotes: Emotes::new(motion), find: None, draft: String::new(),
             said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
         };
@@ -187,6 +191,7 @@ impl App {
         let saved = self.kept(saved).unwrap_or_default();
         self.chat.extend(saved);
         self.chat.sort_by_key(|c| c.ts);
+        self.emotes.leave(platform);
         self.rooms[platform as usize] = room;
     }
 
@@ -265,6 +270,9 @@ impl App {
     /// Lets waiting messages in once nobody is about to click.
     fn release(&mut self) {
         if self.holding_still() { return; }
+        self.emotes.catch_up();
+        if self.waiting.is_empty() { return; }
+        self.emotes.stale = true;
         self.chat.append(&mut self.waiting);
         self.chat.sort_by_key(|c| c.ts);
         self.chat.drain(..self.chat.len().saturating_sub(MAX_ROWS));
@@ -317,6 +325,7 @@ impl App {
                 (link.state, link.detail) = (state, detail);
                 self.recheck(platform);
             }
+            Event::Channel { platform, id } => self.emotes.enter(platform, id),
             Event::Spent(units) => self.spend(units),
         }
     }
@@ -448,6 +457,18 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // Without new messages there are no new emotes to know, so this needs no timer.
+        let lists_may_be_due = matches!(message, Message::Net(..) | Message::Motion(_));
+        let task = self.handle(message);
+        let http = &self.twitch_auth.http;
+        let lists = if lists_may_be_due { self.emotes.due() } else { Vec::new() };
+        let lists = lists.into_iter().map(|of| Task::perform(emotes::load(http.clone(), emotes::SITES.map(Into::into), of.clone()), move |list| Message::Emotes(Arrived::List { of: of.clone(), list })));
+        let pictures = if self.emotes.stale { self.emotes.wanted(self.chat.iter()) } else { Vec::new() };
+        let pictures = pictures.into_iter().map(|w| Task::perform(emotes::fetch(http.clone(), w), Message::Emotes));
+        Task::batch(std::iter::once(task).chain(lists).chain(pictures))
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Fonts => {}
             // A connection that was replaced can still have a message on the way.
@@ -493,6 +514,10 @@ impl App {
             Message::Open(Screen::Chat) => self.leave_connections(),
             Message::Open(screen) => self.screen = screen,
             Message::Look(look) => { self.look = look; let saved = self.store.set("theme", look.name()); self.kept(saved); }
+            Message::Motion(motion) => { self.emotes.motion = motion; self.emotes.stale = true; let saved = self.store.set("emotes", motion.name()); self.kept(saved); }
+            Message::Emotes(arrived) => { let hold = self.holding_still(); self.emotes.arrive(arrived, hold); }
+            Message::Opened(id) => return window::scale_factor(id).map(Message::Scale),
+            Message::Scale(scale) => self.emotes.rescale(scale),
             Message::Draft(text) => self.draft = text,
             Message::Send => return self.send(),
             Message::Sent { platform, text, result } => match result {
@@ -572,6 +597,8 @@ impl App {
             watch(Platform::Twitch, self.twitch.clone(), None), watch(Platform::YouTube, None, self.youtube.clone()),
             time::every(LOOK_FOR_UPDATE_EVERY).map(|_| Message::LookForUpdate(false)),
             window::resize_events().map(|(_, size)| Message::Resized(size)), keys, hold,
+            // Emotes are drawn at the exact size of the screen's pixels.
+            window::events().filter_map(|(id, event)| match event { window::Event::Opened { .. } | window::Event::Rescaled(_) => Some(Message::Opened(id)), _ => None }),
         ])
     }
 

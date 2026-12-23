@@ -3,8 +3,10 @@
 
 mod app;
 mod auth;
+mod emotes;
 #[cfg(windows)]
 mod install;
+mod line;
 mod minimal;
 mod model;
 mod signin;

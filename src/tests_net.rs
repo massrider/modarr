@@ -60,7 +60,9 @@ fn signed_in(platform: Platform, token_url: &str) -> Arc<Auth> {
     vault.save(platform.key(), Some(&serde_json::to_string(&tokens).unwrap())).unwrap();
     Arc::new(Auth::new(platform, token_url, "cid", None, vault))
 }
-async fn next(events: &mut mpsc::Receiver<Event>) -> Event { timeout(Duration::from_secs(8), events.next()).await.expect("an event in time").expect("still running") }
+async fn any(events: &mut mpsc::Receiver<Event>) -> Event { timeout(Duration::from_secs(8), events.next()).await.expect("an event in time").expect("still running") }
+/// Leaves out the channel's ID, which has tests of its own.
+async fn next(events: &mut mpsc::Receiver<Event>) -> Event { loop { let event = any(events).await; if !matches!(event, Event::Channel { .. }) { return event; } } }
 fn person() -> (String, String) { ("UC1".into(), "Ann".into()) }
 
 // ---- YouTube ----
@@ -554,4 +556,42 @@ async fn real_youtube() {
     } } }).await;
     println!("{said} messages, {odd} with an unexpected ID");
     job.abort();
+}
+
+// ---- emotes ----
+
+#[tokio::test]
+async fn both_platforms_say_which_channel_it_is() {
+    let (_fake, sockets, tw) = twitch(200).await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(tw.watch(tx));
+    let _socket = welcome(&sockets, "s1").await;
+    assert_eq!(any(&mut events).await, Event::Channel { platform: Platform::Twitch, id: "1".into() });
+    job.abort();
+    let (_fake, yt) = youtube(vec![], chat_page(&["top", "all"]), r#""isLiveNow":true,"externalChannelId":"UChost""#).await;
+    let (tx, mut events) = mpsc::channel(20);
+    let job = tokio::spawn(yt.watch(tx));
+    assert_eq!(any(&mut events).await, Event::Channel { platform: Platform::YouTube, id: "UChost".into() });
+    job.abort();
+}
+
+#[tokio::test]
+async fn emote_lists_come_from_all_three_and_one_that_is_down_is_named() {
+    let fake = Fake::start(|a| match a.path.as_str() {
+        "/7/v3/users/google/UC_1-x" => (200, json!({ "emote_set": { "emotes": [{ "id": "a", "name": "Same", "data": { "host": { "files": [{ "name": "1x.webp", "width": 64, "height": 32 }] } } },
+            { "id": "b", "name": "Seven", "data": { "host": { "files": [{ "name": "1x.webp", "width": 32, "height": 32 }] } } }] } }).to_string()),
+        "/b/3/cached/users/youtube/UC_1-x" => (503, String::new()),
+        "/f/v1/room/yt/UC_1-x" => (200, json!({ "sets": { "5": { "id": 5, "emoticons": [{ "id": 7, "name": "Same", "width": 20, "height": 20 }] } } }).to_string()),
+        "/7/v3/users/twitch/9" | "/b/3/cached/users/twitch/9" | "/f/v1/room/id/9" => (404, json!({ "message": "user not found" }).to_string()),
+        other => panic!("unexpected request: {other}"),
+    }).await;
+    let sites = ["7", "b", "f"].map(|s| format!("{}/{s}", fake.url));
+    let load = async |p, id: &str| crate::emotes::load(crate::auth::client(), sites.clone(), Some((p, id.into()))).await;
+    let list = load(Platform::YouTube, "UC_1-x").await;
+    assert_eq!(list.trouble, ["BTTV"]);
+    assert_eq!((list.width("Same"), list.width("Seven")), (Some(20.0), Some(32.0)), "FFZ goes before 7TV");
+    assert_eq!(load(Platform::Twitch, "9").await.trouble, [""; 0], "a channel without emotes is not a problem");
+    let before = fake.asked.lock().unwrap().len();
+    load(Platform::Twitch, "../../admin").await;
+    assert_eq!(fake.asked.lock().unwrap().len(), before, "an odd ID is not put in an address");
 }

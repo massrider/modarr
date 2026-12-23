@@ -1,5 +1,7 @@
 //! What the screens look like. Colours and layout follow the design canvas.
 use crate::app::{App, DAILY_UNITS, FULL, Field, HOLD, Look, Message, SMALL, Screen, Tab, Update, is_today, length};
+use crate::emotes::{Motion, Piece};
+use crate::line::{Line, Pile, Span, room};
 use crate::minimal;
 use crate::model::{Action, Chat, Platform, State};
 use crate::store::Logged;
@@ -118,20 +120,33 @@ pub fn list<'a>(app: &'a App, line: fn(&'a App, &'a Chat) -> El<'a>) -> El<'a> {
 }
 
 /// The small window has no room for a time column, so there the time goes on the same line.
-fn words<'a>(c: &'a Chat, name: Color, with_time: bool) -> El<'a> {
+fn words<'a>(app: &'a App, c: &'a Chat, name: Color, with_time: bool) -> El<'a> {
     let time = if with_time { format!("{LTR}{}  ", clock(c.ts)) } else { LTR.to_string() };
-    rich_text::<(), Message, Theme, iced::Renderer>([
-        span(time).size(14).color(MUTED),
-        span(&*c.user_name).font(BOLD).color(name), span(format!("  {LTR}")),
-        span(&*c.text).color(if c.deleted { MUTED } else { TEXT }).strikethrough(c.deleted),
-    ]).size(16).width(Fill).into()
+    said(app, c, vec![span(time).size(14).color(MUTED), span(&*c.user_name).font(BOLD).color(name), span(format!("  {LTR}"))], 16.0)
+}
+
+/// What someone said, with its emotes, after `spans`.
+pub fn said<'a>(app: &'a App, c: &'a Chat, mut spans: Vec<Span<'a>>, size: f32) -> El<'a> {
+    let mut piles = Vec::new();
+    for piece in app.emotes.pieces(c.platform, &c.text) {
+        let words = match piece {
+            Piece::Text(text) => span(text).strikethrough(c.deleted),
+            Piece::Emotes(pile) => {
+                piles.push(Pile { span: spans.len(), pictures: pile.iter().filter_map(|e| app.emotes.picture(e)).collect() });
+                let (width, height) = pile.iter().fold((0.0_f32, 0.0_f32), |(w, h), e| (w.max(e.width), h.max(e.height)));
+                span(room(width, size)).size(size).line_height(iced::Pixels(height.max(size * 1.3)))
+            }
+        };
+        spans.push(words.color(if c.deleted { MUTED } else { TEXT }));
+    }
+    Line { spans, piles, size, moving: app.emotes.motion == Motion::Moving, faded: c.deleted }.into()
 }
 
 fn line<'a>(app: &'a App, c: &'a Chat) -> El<'a> {
     let small = app.is_small();
     let open = app.selected.as_ref().is_some_and(|s| (s.platform, &s.id) == (c.platform, &c.id));
-    let content: El<'_> = if small { words(c, tint(c.platform), true) } else {
-        row![text(clock(c.ts)).size(14).color(MUTED).width(44), text(short(c.platform)).font(BOLD).size(14).color(tint(c.platform)).width(28), words(c, Color::WHITE, false)].spacing(8).align_y(Center).into()
+    let content: El<'_> = if small { words(app, c, tint(c.platform), true) } else {
+        row![text(clock(c.ts)).size(14).color(MUTED).width(44), text(short(c.platform)).font(BOLD).size(14).color(tint(c.platform)).width(28), words(app, c, Color::WHITE, false)].spacing(8).align_y(Center).into()
     };
     let line = button(content).width(Fill).padding(if small { [6, 14] } else { [6, 16] }).style(message(open)).on_press(Message::Select((c.platform, c.id.clone())));
     if !(open && small) { return line.into(); }
@@ -274,10 +289,13 @@ fn settings(app: &App) -> El<'_> {
         column![text("Install Modarr on this PC").font(BOLD), text("Gives it a folder of its own and adds it to Windows Search and the Start menu.").size(14).color(MUTED)].spacing(4).width(Fill),
         button(text("Install").font(BOLD)).padding([11, 18]).style(control).on_press(Message::Install),
     ].spacing(12).align_y(Center)).padding(16).style(|_| container::background(PANEL).border(Border { color: LINE, width: 1.0, radius: 8.into() })));
-    let looks = row(Look::ALL.map(|look| button(text(look.name()).font(BOLD).size(15)).padding([9, 18]).style(segment(app.look == look)).on_press(Message::Look(look)).into()));
-    let looks = container(looks).padding(4).style(|_| container::background(PANEL).border(Border { radius: 8.into(), ..Border::default() }));
     let what = match app.look { Look::Minimal => "Just the chat, close together. Pick a message to see who wrote it.", Look::Classic => "More room, larger text, and a panel beside the chat." };
-    let theme = row![column![text("Theme").font(BOLD), text(what).size(14).color(MUTED)].spacing(4).width(Fill), looks].spacing(12).align_y(Center);
+    let theme = choice("Theme", what.into(), MUTED, Look::ALL.map(|l| (l.name(), app.look == l, Message::Look(l))));
+    let silent = app.emotes.trouble();
+    let (what, tone) = if app.emotes.motion == Motion::Off { ("They show as plain words.".into(), MUTED) }
+        else if silent.is_empty() { ("7TV, BTTV and FFZ. They are asked for the emotes of your channel.".into(), MUTED) }
+        else { (format!("No answer from {}. Those emotes show as plain words. Modarr will ask again soon.", silent.join(" and ")), NOTICE) };
+    let emotes = choice("Emotes", what, tone, Motion::ALL.map(|m| (m.name(), app.emotes.motion == m, Message::Motion(m))));
     let done = button(text(if first { "Open chat" } else { "Done" }).font(BOLD)).padding([12, 24]).style(primary).on_press(Message::Open(Screen::Chat));
     let left = DAILY_UNITS.saturating_sub(app.units) / 200;
     let youtube = section(app, Platform::YouTube, "youtube.com/@name", Field::YouTubeChannel, &app.fields.youtube,
@@ -300,7 +318,7 @@ fn settings(app: &App) -> El<'_> {
     let twitch = section(app, Platform::Twitch, "Channel name", Field::TwitchChannel, &app.fields.twitch, if app.link(Platform::Twitch).account.is_some() { String::new() } else { "Sign in to read and moderate Twitch chat.".into() });
     let rule = || container(space().width(Fill).height(1)).style(|_| container::background(EDGE));
     let about = row![text(format!("Modarr {VERSION}")).color(MUTED), space().width(Fill), update(app)].align_y(Center);
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(theme).push(rule()).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(theme).push(emotes).push(rule()).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 
@@ -321,6 +339,13 @@ fn section<'a>(app: &'a App, p: Platform, hint: &'a str, field: Field, value: &'
     if let Some(note) = &link.signing { all = all.push(text(note).color(NOTICE)); }
     if !why.is_empty() { all = all.push(text(why).size(14).color(MUTED)); }
     all.into()
+}
+
+/// A setting with a few answers, all in view.
+fn choice<'a, const N: usize>(name: &'a str, what: String, tone: Color, answers: [(&'a str, bool, Message); N]) -> El<'a> {
+    let answers = row(answers.map(|(label, on, message)| button(text(label).font(BOLD).size(15)).padding([9, 18]).style(segment(on)).on_press(message).into()));
+    let answers = container(answers).padding(4).style(|_| container::background(PANEL).border(Border { radius: 8.into(), ..Border::default() }));
+    row![column![text(name).font(BOLD), text(what).size(14).color(tone)].spacing(4).width(Fill), answers].spacing(12).align_y(Center).into()
 }
 
 fn labelled<'a>(label: &'a str, field: El<'a>) -> El<'a> { column![text(label).size(14).color(MUTED), field].spacing(6).width(Fill).into() }
