@@ -418,7 +418,7 @@ pub mod tests {
         e.arrive(Arrived::List { of: None, list: listed(&seven_list(everywhere)) }, false);
         e
     }
-    fn chat(platform: Platform, text: &str) -> Chat { Chat { platform, id: "1".into(), user_id: "1".into(), user_name: "a".into(), color: None, roles: vec![], text: text.into(), emotes: vec![], ts: 0, deleted: false } }
+    fn chat(platform: Platform, text: &str) -> Chat { Chat { platform, id: "1".into(), user_id: "1".into(), user_name: "a".into(), color: None, roles: vec![], text: text.into(), emotes: vec![], ts: 0, deleted: false, from: None } }
     fn seen(e: &Emotes, platform: Platform, text: &str) -> Vec<String> { show(&e.pieces(&chat(platform, text))) }
     fn show(pieces: &[Piece]) -> Vec<String> {
         pieces.iter().map(|p| match p { Piece::Text(t) => format!("{t:?}"), Piece::Emotes(pile) => pile.iter().map(|e| e.files[0].split('/').nth(4).unwrap()).collect::<Vec<_>>().join("+") }).collect()

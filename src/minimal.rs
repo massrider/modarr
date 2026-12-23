@@ -1,7 +1,7 @@
 //! The Minimal look, laid out like Chatterino: one thin bar, the chat, and a line to type in.
 use crate::app::{App, FULL, Message, SMALL, Screen, Update};
 use crate::model::{Chat, Platform};
-use crate::view::{ACCENT, BOLD, EDGE, El, LTR, MUTED, PANEL, RAISED, TEXT, action, ban, bare, clock, delete, dot, failed, list, message, news, person, primary, said, segment, short, timeout, tint, trouble};
+use crate::view::{ACCENT, BOLD, EDGE, El, LTR, MUTED, PANEL, RAISED, TEXT, action, ban, bare, clock, delete, dot, failed, list, message, news, person, primary, said, segment, shared, short, timeout, tint, trouble};
 use iced::widget::{button, column, container, row, space, span, stack, text, text_input};
 use iced::{Border, Center, Color, Fill, Padding, color};
 
@@ -56,6 +56,7 @@ fn line<'a>(app: &'a App, c: &'a Chat) -> El<'a> {
     let words = said(app, c, vec![
         span(format!("{LTR}{} ", clock(c.ts))).size(SMALLER).color(MUTED),
         span(from).size(SMALLER).font(BOLD).color(tint(c.platform)), span(if from.is_empty() { "" } else { " " }),
+        span(shared(c)).size(SMALLER).color(MUTED),
         span(&*c.user_name).font(BOLD).color(name_color(c)), span(format!(": {LTR}")),
     ], SIZE as f32);
     let line = button(words).width(Fill).padding([3, 8]).style(message(open)).on_press(Message::Select((c.platform, c.id.clone())));

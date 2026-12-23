@@ -10,7 +10,7 @@ use iced_test::Simulator;
 use std::{sync::Arc, time::Instant};
 
 fn chat(id: &str, platform: Platform, user: &str, text: &str) -> Chat {
-    Chat { platform, id: id.into(), user_id: format!("id-{user}"), user_name: user.into(), color: None, roles: vec![], text: text.into(), emotes: vec![], ts: now() - 60_000 + id.bytes().map(i64::from).sum::<i64>(), deleted: false }
+    Chat { platform, id: id.into(), user_id: format!("id-{user}"), user_name: user.into(), color: None, roles: vec![], text: text.into(), emotes: vec![], ts: now() - 60_000 + id.bytes().map(i64::from).sum::<i64>(), deleted: false, from: None }
 }
 fn settings() -> iced::Settings { iced::Settings { default_font: REGULAR, fonts: crate::FONTS.map(Into::into).to_vec(), ..iced::Settings::default() } }
 
@@ -554,6 +554,22 @@ async fn look_emotes() {
         for wanted in a.emotes.wanted(a.chat.iter()) { let _ = a.update(Message::Emotes(fetch(http.clone(), wanted).await)); }
         net(&mut a, Event::Deleted { platform: Platform::Twitch, id: "p5".into() });
         let name = format!("target/look-emotes-{}-{}", look.name(), size.width);
+        let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
+        assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("{name}.png")).unwrap());
+    }
+}
+
+/// Draws a Shared Chat to target/look-shared-*.png, with made-up people. Run with: ./check.sh test look_shared -- --ignored
+#[test]
+#[ignore = "writes images to look at"]
+fn look_shared() {
+    for (look, size) in [(Look::Minimal, Size::new(900.0, 360.0)), (Look::Minimal, Size::new(380.0, 360.0)), (Look::Classic, Size::new(1180.0, 360.0))] {
+        let mut a = app(size);
+        let _ = a.update(Message::Look(look));
+        for (n, (user, from, text)) in [("pixelmoth", None, "good evening everyone"), ("tofu_knight", Some("guest_streamer"), "hello from the other stream"), ("Marcy", None, "welcome over!"), ("gearbox_gail", Some("guest_streamer"), "the raid boss is up next for us too, see you both there in a minute")].into_iter().enumerate() {
+            net(&mut a, Event::Said(Chat { ts: now() + n as i64, from: from.map(Into::into), ..chat(&format!("p{n}"), Platform::Twitch, user, text) }));
+        }
+        let name = format!("target/look-shared-{}-{}", look.name(), size.width);
         let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
         assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("{name}.png")).unwrap());
     }

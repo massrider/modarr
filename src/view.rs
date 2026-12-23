@@ -122,8 +122,11 @@ pub fn list<'a>(app: &'a App, line: fn(&'a App, &'a Chat) -> El<'a>) -> El<'a> {
 /// The small window has no room for a time column, so there the time goes on the same line.
 fn words<'a>(app: &'a App, c: &'a Chat, name: Color, with_time: bool) -> El<'a> {
     let time = if with_time { format!("{LTR}{}  ", clock(c.ts)) } else { LTR.to_string() };
-    said(app, c, vec![span(time).size(14).color(MUTED), span(&*c.user_name).font(BOLD).color(name), span(format!("  {LTR}"))], 16.0)
+    said(app, c, vec![span(time).size(14).color(MUTED), span(shared(c)).size(14).color(MUTED), span(&*c.user_name).font(BOLD).color(name), span(format!("  {LTR}"))], 16.0)
 }
+
+/// The other channel a Twitch Shared Chat message was sent in, before the name. Empty for the rest.
+pub fn shared(c: &Chat) -> String { c.from.as_ref().map(|from| format!("{LTR}#{from} ")).unwrap_or_default() }
 
 /// What someone said, with its emotes, after `spans`.
 pub fn said<'a>(app: &'a App, c: &'a Chat, mut spans: Vec<Span<'a>>, size: f32) -> El<'a> {

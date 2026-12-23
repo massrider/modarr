@@ -209,6 +209,8 @@ fn event(json: &Value) -> Option<Event> {
                 platform, id: text("message_id")?, user_id: text("chatter_user_id")?, user_name: clean(&text("chatter_user_name")?),
                 color: event["color"].as_str().and_then(color),
                 roles, text: words, emotes, ts: at.timestamp_millis(), deleted: false,
+                // Null in the channel's own messages, set on copies from the other channels in a Shared Chat.
+                from: text("source_broadcaster_user_login").filter(|s| !s.is_empty()).map(|s| clean(&s)),
             })
         }
         "channel.chat.message_delete" => Event::Deleted { platform, id: text("message_id")? },
@@ -220,6 +222,24 @@ fn event(json: &Value) -> Option<Event> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    fn said(source: serde_json::Value) -> Option<crate::model::Chat> {
+        let mut event = json!({ "message_id": "m", "chatter_user_id": "5", "chatter_user_name": "Ann", "message": { "text": "hi" } });
+        event.as_object_mut().unwrap().extend(source.as_object().unwrap().clone());
+        let json = json!({ "metadata": { "subscription_type": "channel.chat.message", "message_timestamp": "2026-12-23T10:00:00Z" }, "payload": { "event": event } });
+        match super::event(&json) { Some(crate::model::Event::Said(c)) => Some(c), _ => None }
+    }
+
+    /// Fields as in Twitch's reference: null in the channel's own messages and outside a Shared Chat.
+    #[test]
+    fn a_shared_chat_copy_says_where_it_was_sent() {
+        assert_eq!(said(json!({})).unwrap().from, None);
+        assert_eq!(said(json!({ "source_broadcaster_user_login": null, "is_source_only": false })).unwrap().from, None);
+        let copy = json!({ "source_broadcaster_user_id": "9", "source_broadcaster_user_login": "guest\u{202e}x", "source_broadcaster_user_name": "Guest", "source_message_id": "s" });
+        assert_eq!(said(copy).unwrap().from.as_deref(), Some("guestx"));
+    }
+
     /// Says hello to the real server, without a sign-in and without asking for anything.
     #[tokio::test]
     #[ignore = "uses the internet"]

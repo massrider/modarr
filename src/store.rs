@@ -61,6 +61,8 @@ impl Store {
         if db.prepare("SELECT color FROM messages").is_err() { db.execute_batch("ALTER TABLE messages ADD COLUMN color INTEGER")?; }
         // New in 0.7.0, in the same way.
         if db.prepare("SELECT emotes FROM messages").is_err() { db.execute_batch("ALTER TABLE messages ADD COLUMN emotes TEXT")?; }
+        // New in 0.8.0, in the same way.
+        if db.prepare("SELECT source FROM messages").is_err() { db.execute_batch("ALTER TABLE messages ADD COLUMN source TEXT")?; }
         db.execute("DELETE FROM messages WHERE ts < ?", [now() - KEEP_DAYS * DAY])?;
         Ok(Self(db))
     }
@@ -74,8 +76,8 @@ impl Store {
 
     /// False when it was already there.
     pub fn add(&self, m: &Chat, channel: &str) -> rusqlite::Result<bool> {
-        self.0.prepare_cached("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel, color, emotes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
-            .execute(params![m.platform.key(), m.id, m.user_id, m.user_name, serde_json::json!(m.roles).to_string(), m.text, m.ts, m.deleted, channel, m.color.map(|[r, g, b]| u32::from_be_bytes([0, r, g, b])), saved(&m.emotes)]).map(|n| n > 0)
+        self.0.prepare_cached("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel, color, emotes, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+            .execute(params![m.platform.key(), m.id, m.user_id, m.user_name, serde_json::json!(m.roles).to_string(), m.text, m.ts, m.deleted, channel, m.color.map(|[r, g, b]| u32::from_be_bytes([0, r, g, b])), saved(&m.emotes), m.from]).map(|n| n > 0)
     }
     pub fn recent(&self, room: &Room, limit: u32) -> rusqlite::Result<Vec<Chat>> {
         let mut found = self.chats("SELECT * FROM messages WHERE platform = ? AND channel = ? ORDER BY ts DESC LIMIT ?", params![room.platform.key(), room.channel, limit])?;
@@ -167,6 +169,7 @@ fn chat(r: &Row<'_>) -> rusqlite::Result<Option<Chat>> {
         color: r.get::<_, Option<u32>>("color")?.map(|c| { let [_, r, g, b] = c.to_be_bytes(); [r, g, b] }),
         roles: serde_json::from_str(&r.get::<_, String>("roles")?).unwrap_or_default(),
         emotes: own_emotes(platform, &text, r.get("emotes")?), text, ts: r.get("ts")?, deleted: r.get("deleted")?,
+        from: r.get::<_, Option<String>>("source")?.map(|s| clean(&s)),
     }))
 }
 
@@ -176,7 +179,7 @@ mod tests {
     const TW: Platform = Platform::Twitch;
     fn room() -> Room { Room { platform: TW, channel: "host".into() } }
     fn said(id: &str, ts: i64) -> Chat {
-        Chat { platform: TW, id: id.into(), user_id: "5".into(), user_name: "Ann".into(), color: Some([255, 105, 180]), roles: vec!["mod".into()], text: "hi 🔥".into(), emotes: vec![], ts, deleted: false }
+        Chat { platform: TW, id: id.into(), user_id: "5".into(), user_name: "Ann".into(), color: Some([255, 105, 180]), roles: vec!["mod".into()], text: "hi 🔥".into(), emotes: vec![], ts, deleted: false, from: None }
     }
     fn timeout(seconds: u32) -> Action { Action::Timeout { user_id: "5".into(), user_name: "Ann".into(), seconds } }
 
@@ -190,7 +193,7 @@ mod tests {
             assert!(!s.add(&said("new", now()), "host").unwrap(), "the same message twice");
             s.add_note(TW, "5", "keep").unwrap();
             // The server version also saved Kick, which this app does not know.
-            s.0.execute("INSERT INTO messages VALUES ('kick', 'k', '5', 'Ann', '[]', 'hi', ?, 0, 'host', NULL, NULL)", [now()]).unwrap();
+            s.0.execute("INSERT INTO messages VALUES ('kick', 'k', '5', 'Ann', '[]', 'hi', ?, 0, 'host', NULL, NULL, NULL)", [now()]).unwrap();
         }
         let s = Store::open(&path).unwrap();
         let ids: Vec<_> = s.recent(&room(), 200).unwrap().into_iter().map(|c| c.id).collect();
@@ -201,14 +204,14 @@ mod tests {
         for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
     }
 
-    /// A database from 0.4.1 has no colours and no emotes. Nothing in it may get lost, and 0.4.1 must still be able to use it.
+    /// A database from 0.4.1 has no colours, emotes or source channels. Nothing in it may get lost, and 0.4.1 must still be able to use it.
     #[test]
     fn an_older_history_opens_with_everything_in_it() {
         let path = std::env::temp_dir().join(format!("modarr-old-{}.db", std::process::id()));
         let add = "INSERT INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel) VALUES ('twitch', ?, '5', 'Ann', '[]', 'hi', ?, 0, 'host')";
         {
             let s = Store::open(&path).unwrap();
-            s.0.execute_batch("ALTER TABLE messages DROP COLUMN color; ALTER TABLE messages DROP COLUMN emotes").unwrap();
+            s.0.execute_batch("ALTER TABLE messages DROP COLUMN color; ALTER TABLE messages DROP COLUMN emotes; ALTER TABLE messages DROP COLUMN source").unwrap();
             s.0.execute(add, params!["old", now() - 2]).unwrap();
             s.set("twitchChannel", "host").unwrap();
             s.add_note(TW, "5", "keep").unwrap();
@@ -222,6 +225,17 @@ mod tests {
             s.0.execute("INSERT OR IGNORE INTO messages (platform, id, userId, userName, roles, text, ts, deleted, channel) VALUES ('twitch', 'by-0.4.1', '5', 'Ann', '[]', 'hi', ?, 0, 'host')", [now()]).unwrap();
         }
         for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", path.display())); }
+    }
+
+    #[test]
+    fn the_channel_of_a_shared_chat_message_is_kept() {
+        let s = Store::in_memory();
+        let m = Chat { from: Some("guest".into()), ..said("m", now()) };
+        s.add(&m, "host").unwrap();
+        s.add(&said("n", now() + 1), "host").unwrap();
+        assert_eq!(s.recent(&room(), 9).unwrap().into_iter().map(|c| c.from).collect::<Vec<_>>(), [Some("guest".into()), None]);
+        s.0.execute("UPDATE messages SET source = 'a\u{202e}b' WHERE id = 'm'", []).unwrap();
+        assert_eq!(s.recent(&room(), 9).unwrap()[0].from.as_deref(), Some("ab"), "made safe on the way in");
     }
 
     #[test]

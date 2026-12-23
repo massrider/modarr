@@ -29,6 +29,8 @@ pub struct Chat {
     /// Milliseconds since 1970.
     pub ts: i64,
     pub deleted: bool,
+    /// In a Twitch Shared Chat, the channel it was sent in when that is another one.
+    pub from: Option<String>,
 }
 
 /// An emote of Twitch or YouTube itself, and which part of the text it stands for.

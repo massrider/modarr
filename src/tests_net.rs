@@ -117,7 +117,7 @@ async fn youtube_reads_every_message_and_spends_units_only_on_actions() {
     let job = tokio::spawn(yt.clone().watch(tx));
     assert_eq!(next(&mut events).await, Event::Spent(1));
     let message = Chat { platform: Platform::YouTube, id: id.clone(), user_id: "UC1".into(), user_name: "@ann".into(), color: None, roles: vec!["mod".into(), "member".into()],
-        text: "hello 🔥:wave::odd:".into(), emotes: vec![own(Platform::YouTube, 10..16, "wave_1")], ts: 1_798_000_000_500, deleted: false };
+        text: "hello 🔥:wave::odd:".into(), emotes: vec![own(Platform::YouTube, 10..16, "wave_1")], ts: 1_798_000_000_500, deleted: false, from: None };
     assert_eq!(next(&mut events).await, Event::Said(message.clone()));
     assert_eq!(next(&mut events).await, Event::Status { platform: Platform::YouTube, state: State::Live, detail: "Stream".into() });
     // "Top chat" hides messages, so the full view must be the one that is read, and without the sign-in.
