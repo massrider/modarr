@@ -261,7 +261,7 @@ pub enum Arrived { List { of: Option<(Platform, String)>, list: Loaded }, Pictur
 enum Shown { Coming, Ready(Picture), Failed }
 
 #[derive(Default)]
-struct Slot { id: String, /// When to ask for the list. None is now.
+struct Slot { /// When to ask for the list. None is now.
     next: Option<Instant>, list: Loaded }
 
 #[derive(Debug, PartialEq)]
@@ -270,8 +270,13 @@ pub enum Piece<'a> { Text(&'a str), /// The first one, and whatever goes on top 
 
 pub struct Emotes {
     pub motion: Motion,
-    /// One for each platform, in order, and the emotes that work everywhere.
-    slots: [Slot; 3],
+    /// Every channel in a tab, by platform and the platform's own ID for it. Kept while its tab is
+    /// closed to view, so that changing tabs needs no new lists.
+    channels: HashMap<(Platform, String), Slot>,
+    /// The emotes that work everywhere.
+    everywhere: Slot,
+    /// The channels of the tab on screen, for each platform.
+    open: [String; 2],
     pictures: HashMap<String, Shown>,
     scale: f32,
     /// What came while the chat held still. It would move the rows.
@@ -281,22 +286,27 @@ pub struct Emotes {
 }
 
 impl Emotes {
-    pub fn new(motion: Motion) -> Self { Self { motion, slots: Default::default(), pictures: HashMap::new(), scale: 1.0, late: Vec::new(), stale: false } }
+    pub fn new(motion: Motion) -> Self { Self { motion, channels: HashMap::new(), everywhere: Slot::default(), open: Default::default(), pictures: HashMap::new(), scale: 1.0, late: Vec::new(), stale: false } }
 
-    /// Forgets the emotes of the channel that was open.
-    pub fn leave(&mut self, p: Platform) { self.slots[p as usize] = Slot::default(); }
-    pub fn enter(&mut self, p: Platform, id: String) {
-        let slot = &mut self.slots[p as usize];
-        if slot.id != id { *slot = Slot { id, ..Slot::default() }; }
+    /// A channel that is in a tab now. Its list is asked for with the next ones that are due.
+    pub fn add(&mut self, p: Platform, id: &str) {
+        if !id.is_empty() { self.channels.entry((p, id.to_owned())).or_default(); }
     }
+    /// Forgets the channels that no tab has any more.
+    pub fn keep_only(&mut self, wanted: &[(Platform, String)]) {
+        self.channels.retain(|key, _| wanted.contains(key));
+        for (n, open) in self.open.iter_mut().enumerate() { if !wanted.contains(&(Platform::ALL[n], open.clone())) { open.clear(); } }
+    }
+    /// The channels of the tab on screen. Empty for a platform it has none on.
+    pub fn show(&mut self, ids: [String; 2]) { if self.open != ids { self.open = ids; self.stale = true; } }
 
     /// The lists to ask for now.
     pub fn due(&mut self) -> Vec<Option<(Platform, String)>> {
-        if self.motion == Motion::Off || self.slots[..2].iter().all(|s| s.id.is_empty()) { return Vec::new(); }
+        if self.motion == Motion::Off || self.channels.is_empty() { return Vec::new(); }
         let mut due = Vec::new();
-        for (n, slot) in self.slots.iter_mut().enumerate() {
-            let of = Platform::ALL.get(n).map(|p| (*p, slot.id.clone()));
-            if of.is_some() && slot.id.is_empty() || slot.next.is_some_and(|at| Instant::now() < at) { continue; }
+        let slots = self.channels.iter_mut().map(|((p, id), slot)| (Some((*p, id.clone())), slot)).chain([(None, &mut self.everywhere)]);
+        for (of, slot) in slots {
+            if slot.next.is_some_and(|at| Instant::now() < at) { continue; }
             slot.next = Some(Instant::now() + FRESH);
             due.push(of);
         }
@@ -309,9 +319,8 @@ impl Emotes {
         if hold && !matches!(arrived, Arrived::Picture { picture: Some(_), .. }) { self.late.push(arrived); return; }
         match arrived {
             Arrived::List { of, list } => {
-                let slot = &mut self.slots[of.as_ref().map_or(2, |(p, _)| *p as usize)];
-                // The channel may have changed meanwhile.
-                if of.is_some_and(|(_, id)| id != slot.id) { return; }
+                // The channel may have left every tab meanwhile.
+                let Some(slot) = (match of { Some(key) => self.channels.get_mut(&key), None => Some(&mut self.everywhere) }) else { return };
                 // Keep what the silent one said before.
                 if list.trouble.is_empty() { slot.list = list; } else { slot.next = Some(Instant::now() + ASK_AGAIN); slot.list.set.extend(list.set); slot.list.trouble = list.trouble; }
                 self.pictures.retain(|_, p| !matches!(p, Shown::Failed));
@@ -344,7 +353,8 @@ impl Emotes {
 
     /// The emotes of the channel go before the ones that work everywhere.
     fn find(&self, p: Platform, word: &str) -> Option<&Emote> {
-        self.slots[p as usize].list.set.get(word).or_else(|| self.slots[2].list.set.get(word)).filter(|e| self.is_usable(e))
+        let channel = self.channels.get(&(p, self.open[p as usize].clone())).and_then(|s| s.list.set.get(word));
+        channel.or_else(|| self.everywhere.list.set.get(word)).filter(|e| self.is_usable(e))
     }
     fn is_usable(&self, e: &Emote) -> bool { !matches!(self.pictures.get(&e.files[0]), Some(Shown::Failed)) }
     pub fn picture(&self, e: &Emote) -> Option<&Picture> { match self.pictures.get(&e.files[0])? { Shown::Ready(p) => Some(p), _ => None } }
@@ -382,7 +392,7 @@ impl Emotes {
 
     /// The services that did not answer.
     pub fn trouble(&self) -> Vec<&'static str> {
-        let silent: HashSet<_> = self.slots.iter().flat_map(|s| &s.list.trouble).copied().collect();
+        let silent: HashSet<_> = self.channels.values().chain([&self.everywhere]).flat_map(|s| &s.list.trouble).copied().collect();
         SERVICES.into_iter().filter(|s| silent.contains(s)).collect()
     }
 }
@@ -413,7 +423,8 @@ pub mod tests {
     /// Twitch channel "1" and what works everywhere.
     fn emotes(channel: &[(&str, u32, bool)], everywhere: &[(&str, u32, bool)]) -> Emotes {
         let mut e = Emotes::new(Motion::Moving);
-        e.enter(Platform::Twitch, "1".into());
+        e.add(Platform::Twitch, "1");
+        e.show(["1".into(), String::new()]);
         e.arrive(Arrived::List { of: Some((Platform::Twitch, "1".into())), list: listed(&seven_list(channel)) }, false);
         e.arrive(Arrived::List { of: None, list: listed(&seven_list(everywhere)) }, false);
         e
@@ -483,14 +494,23 @@ pub mod tests {
     }
 
     #[test]
-    fn a_channel_goes_before_everywhere_and_a_late_list_for_another_channel_is_dropped() {
+    fn a_channel_goes_before_everywhere_and_each_tab_keeps_its_own() {
         let mut e = emotes(&[("Same", 64, false)], &[("Same", 32, false)]);
         let width = |e: &Emotes| e.find(Platform::Twitch, "Same").map(|e| e.width);
         assert_eq!(width(&e), Some(64.0));
-        e.leave(Platform::Twitch);
-        e.enter(Platform::Twitch, "2".into());
-        e.arrive(Arrived::List { of: Some((Platform::Twitch, "1".into())), list: listed(&seven_list(&[("Same", 96, false)])) }, false);
+        // Another tab, whose channel has no list yet.
+        e.add(Platform::Twitch, "2");
+        e.show(["2".into(), String::new()]);
         assert_eq!(width(&e), Some(32.0));
+        // A list for a channel that no tab has is dropped.
+        e.arrive(Arrived::List { of: Some((Platform::Twitch, "3".into())), list: listed(&seven_list(&[("Same", 96, false)])) }, false);
+        e.show(["3".into(), String::new()]);
+        assert_eq!(width(&e), Some(32.0));
+        // Back in the first tab, its list is still there.
+        e.show(["1".into(), String::new()]);
+        assert_eq!(width(&e), Some(64.0));
+        e.keep_only(&[(Platform::Twitch, "2".into())]);
+        assert_eq!(width(&e), Some(32.0), "a closed tab's channel is forgotten");
     }
 
     #[test]
@@ -564,7 +584,8 @@ pub mod tests {
     fn lists_are_asked_for_once_and_again_after_trouble() {
         let mut e = Emotes::new(Motion::Off);
         assert!(e.due().is_empty(), "no channel, nothing to ask");
-        e.enter(Platform::Twitch, "1".into());
+        e.add(Platform::Twitch, "1");
+        e.show(["1".into(), String::new()]);
         assert!(e.due().is_empty(), "nobody is contacted while emotes are off");
         e.motion = Motion::Still;
         let twitch = Some((Platform::Twitch, "1".to_owned()));
@@ -572,9 +593,9 @@ pub mod tests {
         assert!(e.due().is_empty());
         e.arrive(Arrived::List { of: twitch.clone(), list: listed(&seven_list(&[("Wide", 96, false)])) }, false);
         let soon = Instant::now() + ASK_AGAIN;
-        assert!(e.slots[0].next.unwrap() > soon);
+        assert!(e.channels[&(Platform::Twitch, "1".into())].next.unwrap() > soon);
         e.arrive(Arrived::List { of: twitch, list: Loaded { trouble: vec!["7TV"], ..Loaded::default() } }, false);
-        assert!(e.slots[0].next.unwrap() <= soon + Duration::from_secs(1) && e.due().is_empty());
+        assert!(e.channels[&(Platform::Twitch, "1".into())].next.unwrap() <= soon + Duration::from_secs(1) && e.due().is_empty());
         assert_eq!((e.trouble(), seen(&e, Platform::Twitch, "Wide")), (vec!["7TV"], vec!["idWide".into()]), "what was known stays");
     }
 

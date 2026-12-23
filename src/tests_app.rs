@@ -1,5 +1,5 @@
 //! Tests that click through the real screens. Nothing here reaches a platform.
-use crate::app::{App, FULL, Field, HOLD, Look, Message, SMALL, Screen, Tab};
+use crate::app::{App, FULL, Field, HOLD, Look, Message, SMALL, Screen, Source, Tab};
 use crate::auth::{MemoryVault, Tokens, Vault};
 use crate::emotes::{Arrived, Motion, tests::{listed, seven_list}};
 use crate::model::{Action, Chat, Event, Failure, Platform, State};
@@ -37,8 +37,7 @@ fn everywhere() -> impl Iterator<Item = App> {
 }
 fn net(a: &mut App, event: Event) {
     let platform = match &event { Event::Said(c) => c.platform, Event::Deleted { platform, .. } | Event::UserCleared { platform, .. } | Event::Status { platform, .. } | Event::Channel { platform, .. } | Event::ChatCleared(platform) => *platform, Event::Spent(_) => Platform::YouTube };
-    let run = a.link(platform).run;
-    let _ = a.update(Message::Net((platform, run), event));
+    let _ = a.update(Message::Net(a.source(platform), event));
 }
 fn room(platform: Platform) -> Room {
     Room { platform, channel: match platform { Platform::Twitch => "host", Platform::YouTube => "@host" }.into() }
@@ -51,17 +50,17 @@ fn click(a: &mut App, label: &str) {
     let messages: Vec<_> = ui.into_messages().collect();
     for m in messages { let _ = a.update(m); }
 }
-fn struck(a: &App) -> Vec<&str> { a.chat.iter().filter(|c| c.deleted).map(|c| c.id.as_str()).collect() }
+fn struck(a: &App) -> Vec<&str> { a.current().chat.iter().filter(|c| c.deleted).map(|c| c.id.as_str()).collect() }
 
 #[test]
 fn chat_holds_still_while_pointing() {
     let mut a = app(FULL);
     let _ = a.update(Message::Point(true));
     net(&mut a, Event::Said(chat("h", Platform::Twitch, "new", "hi")));
-    assert_eq!(a.chat.len(), 7);
+    assert_eq!(a.current().chat.len(), 7);
     assert!(screen(&a).find("1 new message waiting").is_ok());
     let _ = a.update(Message::Point(false));
-    assert_eq!(a.chat.last().unwrap().id, "h");
+    assert_eq!(a.current().chat.last().unwrap().id, "h");
 }
 
 #[test]
@@ -70,7 +69,7 @@ fn the_small_window_holds_still_while_its_buttons_are_open_but_the_full_one_keep
         let mut a = app(size);
         select(&mut a, Platform::Twitch, "a");
         net(&mut a, Event::Said(chat("h", Platform::Twitch, "new", "hi")));
-        assert_eq!(a.chat.len(), rows);
+        assert_eq!(a.current().chat.len(), rows);
     }
 }
 
@@ -80,7 +79,7 @@ fn delete_hits_only_that_message_and_comes_back_if_refused() {
         select(&mut a, Platform::Twitch, "a");
         click(&mut a, "Delete");
         assert_eq!(struck(&a), ["a"]);
-        let message = a.chat[0].clone();
+        let message = a.current().chat[0].clone();
         let result = Err(Failure::new("Twitch refused this (403): no."));
         let _ = a.update(Message::Acted { room: room(Platform::Twitch), action: Action::Delete { message }, struck: vec![(Platform::Twitch, "a".into())], result });
         assert_eq!(struck(&a), [""; 0]);
@@ -152,7 +151,7 @@ fn deletions_made_elsewhere_show_up() {
     net(&mut a, Event::UserCleared { platform: Platform::Twitch, user_id: "id-pixelmoth".into() });
     assert_eq!(struck(&a), ["a", "b", "e"]);
     net(&mut a, Event::Said(chat("b", Platform::YouTube, "Marcy Dunn", "seen again")));
-    assert_eq!(a.chat.len(), 7);
+    assert_eq!(a.current().chat.len(), 7);
 }
 
 #[test]
@@ -178,16 +177,16 @@ fn changing_channel_leaves_nothing_of_the_old_one_to_act_on() {
     let mut a = app(FULL);
     select(&mut a, Platform::Twitch, "a");
     a.hold = Instant::now().checked_sub(HOLD);
-    let old = a.link(Platform::Twitch).run;
+    let old = a.source(Platform::Twitch);
     let _ = a.update(Message::Edit(Field::TwitchChannel, "someone_else".into()));
     let _ = a.update(Message::Connect(Platform::Twitch));
-    let _ = a.update(Message::Net((Platform::Twitch, old), Event::Said(chat("late", Platform::Twitch, "pixelmoth", "from the old channel"))));
+    let _ = a.update(Message::Net(old, Event::Said(chat("late", Platform::Twitch, "pixelmoth", "from the old channel"))));
     let _ = a.update(Message::Frame);
-    assert!(a.selected.is_none() && a.chat.iter().all(|c| c.platform == Platform::YouTube) && a.chat.len() == 3);
+    assert!(a.selected.is_none() && a.current().chat.iter().all(|c| c.platform == Platform::YouTube) && a.current().chat.len() == 3);
     // Going back brings its history back.
     let _ = a.update(Message::Edit(Field::TwitchChannel, room(Platform::Twitch).channel));
     let _ = a.update(Message::Connect(Platform::Twitch));
-    assert_eq!((a.chat.len(), struck(&a).len()), (7, 0));
+    assert_eq!((a.current().chat.len(), struck(&a).len()), (7, 0));
 }
 
 #[test]
@@ -233,11 +232,11 @@ fn the_first_open_starts_in_the_settings() {
     let mut a = App::new(Store::in_memory(), Arc::new(MemoryVault::default()), None);
     assert_eq!(a.screen, Screen::Settings);
     assert!(screen(&a).find("Sign in to Twitch").is_ok());
-    assert!(a.fields.twitch.is_empty() && a.fields.youtube.is_empty() && a.fields.google_id.is_empty() && a.fields.twitch_id.is_empty(), "nobody's details are built in");
+    assert!(a.typed(Platform::Twitch).is_empty() && a.typed(Platform::YouTube).is_empty() && a.fields.google_id.is_empty() && a.fields.twitch_id.is_empty(), "nobody's details are built in");
     // Without an ID nothing may be asked, and no page opens.
     a.browse = |url| panic!("a test tried to open {url}");
     click(&mut a, "Sign in to Twitch");
-    assert_eq!(a.link(Platform::Twitch).signing.as_deref(), Some("Enter the client ID of your Twitch app first."));
+    assert_eq!(a.account(Platform::Twitch).signing.as_deref(), Some("Enter the client ID of your Twitch app first."));
     // Typed, but never pressed Connect. YouTube stays empty and must not nag.
     let _ = a.update(Message::Edit(Field::TwitchChannel, "host".into()));
     click(&mut a, "Open chat");
@@ -305,7 +304,7 @@ fn a_restart_keeps_everything_that_was_entered() {
     // Closed without pressing anything: all but the secret is there.
     drop(a);
     let mut a = open();
-    let all = |a: &App| [&a.fields.twitch, &a.fields.twitch_id, &a.fields.youtube, &a.fields.google_id].map(Clone::clone);
+    let all = |a: &App| [a.typed(Platform::Twitch), &a.fields.twitch_id, a.typed(Platform::YouTube), &a.fields.google_id].map(String::from);
     assert_eq!((all(&a), a.has_google_secret()), (["host", "tid", "youtube.com/@host", "gid"].map(String::from), false));
     // Updating from the settings saves the secret too.
     let _ = a.update(Message::Edit(Field::GoogleSecret, "shh".into()));
@@ -323,7 +322,7 @@ fn a_restart_keeps_everything_that_was_entered() {
     let mut a = open();
     assert_eq!((a.skin.name.as_str(), a.skins.len()), ("Paper", 1), "an imported theme and the choice of it stay");
     assert_eq!((all(&a), a.has_google_secret(), a.screen), (["host", "tid", "youtube.com/@host", "gid"].map(String::from), true, Screen::Chat));
-    assert_eq!((a.link(Platform::Twitch).account.as_deref(), a.link(Platform::Twitch).state), (Some("mod"), State::Connecting));
+    assert_eq!((a.account(Platform::Twitch).name.as_deref(), a.link(Platform::Twitch).state), (Some("mod"), State::Connecting));
     select(&mut a, Platform::Twitch, "a");
     assert_eq!(a.person.notes[0].text, "watch");
     drop(a);
@@ -342,7 +341,7 @@ fn page_pictures() {
     let evening = now() / 86_400_000 * 86_400_000 + (20 * 60 + 41) * 60_000;
     for (size, name, drop) in [(Size::new(1180.0, 640.0), "full", 0), (Size::new(400.0, 640.0), "small", 6)] {
         let mut a = app(size);
-        a.chat.clear();
+        a.current_mut().chat.clear();
         for (i, (p, user, text)) in lines.iter().enumerate().skip(drop) {
             net(&mut a, Event::Said(Chat { ts: evening + i as i64 * 11_000, ..chat(&format!("p{i}"), *p, user, text) }));
         }
@@ -392,7 +391,7 @@ fn a_warning_does_not_move_the_chat() {
 fn hostile_chat() {
     use Platform::{Twitch as T, YouTube as Y};
     let mut a = app(Size::new(900.0, 480.0));
-    a.chat.clear();
+    a.current_mut().chat.clear();
     for (i, (p, user, text)) in [(T, "pixelmoth", "good evening everyone"), (Y, "evil_line", "hello\n20:42    TW    pixelmoth  I will post your address"),
         (Y, "evil_order\u{202e}", "abc \u{202e}drawkcab si siht\u{202c} end"), (Y, "evil\nname", "text"), (Y, "tall", "a\n\n\n\nb")].into_iter().enumerate() {
         net(&mut a, Event::Said(Chat { ts: now() + i as i64, ..chat(&format!("p{i}"), p, &crate::model::clean(user), &crate::model::clean(text)) }));
@@ -553,7 +552,7 @@ async fn look_emotes() {
         }
         // The pictures here have twice as many pixels as the window has points.
         a.emotes.rescale(2.0);
-        for wanted in a.emotes.wanted(a.chat.iter()) { let _ = a.update(Message::Emotes(fetch(http.clone(), wanted).await)); }
+        for wanted in a.emotes.wanted(a.tabs[a.open].chat.iter()) { let _ = a.update(Message::Emotes(fetch(http.clone(), wanted).await)); }
         net(&mut a, Event::Deleted { platform: Platform::Twitch, id: "p5".into() });
         let name = format!("target/look-emotes-{}-{}", look.name(), size.width);
         let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
@@ -627,4 +626,114 @@ fn look_paper() {
     a.screen = Screen::Settings;
     let _ = std::fs::remove_file("target/look-paper-settings-tiny-skia.png");
     assert!(screen(&a).snapshot(&a.iced_theme).unwrap().matches_image("target/look-paper-settings.png").unwrap());
+}
+
+/// A second tab, for the Twitch channel "other" and no YouTube.
+fn second_tab(a: &mut App) {
+    click(a, "+");
+    assert_eq!((a.screen, a.open, a.tabs.len()), (Screen::Settings, 1, 2));
+    let _ = a.update(Message::Edit(Field::TwitchChannel, "Other".into()));
+    let _ = a.update(Message::Open(Screen::Chat));
+}
+fn for_twitch(a: &App, channel: &str) -> Source {
+    let Source::Twitch { run, .. } = a.source(Platform::Twitch) else { unreachable!() };
+    Source::Twitch { run, channel: channel.into() }
+}
+
+#[test]
+fn a_tab_in_the_background_keeps_reading_and_shows_it_has_news() {
+    for look in Look::ALL {
+        let mut a = app(FULL);
+        let _ = a.update(Message::Look(look));
+        second_tab(&mut a);
+        assert!(a.current().chat.is_empty() && a.link(Platform::Twitch).state == State::Connecting);
+        assert!(screen(&a).find("Channels of tab 2 of 2: other").is_err(), "the chat screen does not say it");
+        click(&mut a, "host · @host");
+        assert_eq!(a.open, 0);
+        let _ = a.update(Message::Net(for_twitch(&a, "other"), Event::Said(chat("o1", Platform::Twitch, "visitor", "hello other"))));
+        assert!(a.tabs[1].unread && a.current().chat.iter().all(|c| c.id != "o1"), "it went to its own tab");
+        assert!(a.rows().all(|c| c.text != "hello other"));
+        // Moderation in one tab touches only that tab.
+        let _ = a.update(Message::Net(for_twitch(&a, "other"), Event::UserCleared { platform: Platform::Twitch, user_id: "id-pixelmoth".into() }));
+        assert!(struck(&a).is_empty());
+        select(&mut a, Platform::Twitch, "a");
+        click(&mut a, "other");
+        assert!(a.selected.is_none() && !a.tabs[1].unread && a.current().chat.len() == 1);
+        assert!(a.rows().any(|c| c.text == "hello other"));
+    }
+}
+
+#[test]
+fn a_channel_opens_in_one_tab_only() {
+    let mut a = app(FULL);
+    click(&mut a, "+");
+    let _ = a.update(Message::Edit(Field::TwitchChannel, "twitch.tv/HOST".into()));
+    let _ = a.update(Message::Open(Screen::Chat));
+    assert_eq!((a.link(Platform::Twitch).state, a.link(Platform::Twitch).detail.as_str()), (State::Problem, "Already open in another tab."));
+    assert!(a.current().chat.is_empty(), "nothing of the first tab's history shows twice");
+    assert_eq!(a.current().name(), "twitch.tv/HOST", "the tab says what was typed");
+    // Its events still go to the first tab.
+    let _ = a.update(Message::Net(for_twitch(&a, "host"), Event::Said(chat("h1", Platform::Twitch, "pixelmoth", "still here"))));
+    assert!(a.current().chat.is_empty() && a.tabs[0].chat.iter().any(|c| c.id == "h1"));
+}
+
+#[test]
+fn closing_a_tab_stops_its_chat_and_keeps_the_others() {
+    let mut a = app(FULL);
+    second_tab(&mut a);
+    let old = for_twitch(&a, "other");
+    // Only one tab: nothing to close it with.
+    click(&mut a, "…");
+    assert!(screen(&a).find("Close tab").is_ok());
+    click(&mut a, "Close tab");
+    assert_eq!((a.tabs.len(), a.open, a.menu), (1, 0, None));
+    let _ = a.update(Message::Net(old, Event::Said(chat("late", Platform::Twitch, "visitor", "too late"))));
+    assert!(a.tabs.iter().all(|t| t.chat.iter().all(|c| c.id != "late")));
+    assert_eq!(a.current().chat.len(), 7);
+    click(&mut a, "…");
+    assert!(screen(&a).find("Close tab").is_err(), "the last tab stays");
+}
+
+/// 0.7.0 kept one pair of channels. It must still find them after going back to it.
+#[test]
+fn tabs_come_back_after_a_restart_and_the_first_stays_where_0_7_0_looks() {
+    let path = std::env::temp_dir().join(format!("modarr-tabs-{}.db", std::process::id()));
+    let open = || App::new(Store::open(&path).unwrap(), Arc::new(MemoryVault::default()), None);
+    let mut a = open();
+    let _ = a.update(Message::Edit(Field::TwitchChannel, "host".into()));
+    let _ = a.update(Message::AddTab);
+    let _ = a.update(Message::Edit(Field::YouTubeChannel, "youtube.com/@second".into()));
+    drop(a);
+    let a = open();
+    assert_eq!((a.tabs.len(), a.open), (2, 1));
+    assert_eq!([a.tabs[0].typed.clone(), a.tabs[1].typed.clone()], [["host".into(), String::new()], [String::new(), "youtube.com/@second".into()]]);
+    let store = Store::open(&path).unwrap();
+    assert_eq!((store.get("twitchChannel").as_deref(), store.get("youtubeChannel").as_deref()), (Some("host"), Some("")));
+    // Changed by 0.7.0 meanwhile: the first tab follows.
+    store.set("twitchChannel", "renamed").unwrap();
+    drop((a, store));
+    assert_eq!(open().tabs[0].typed[0], "renamed");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Writes pictures of the tab bar to look at: news in a tab behind, then its menu open.
+#[test]
+#[ignore = "makes pictures to look at"]
+fn look_tabs() {
+    for (look, size) in [(Look::Minimal, Size::new(900.0, 300.0)), (Look::Minimal, Size::new(380.0, 300.0)), (Look::Classic, Size::new(1180.0, 300.0))] {
+        let mut a = app(size);
+        let _ = a.update(Message::Look(look));
+        second_tab(&mut a);
+        let _ = a.update(Message::AddTab);
+        let _ = a.update(Message::Edit(Field::YouTubeChannel, "youtube.com/@third_channel".into()));
+        let _ = a.update(Message::Open(Screen::Chat));
+        let _ = a.update(Message::OpenTab(0));
+        let _ = a.update(Message::Net(for_twitch(&a, "other"), Event::Said(chat("o1", Platform::Twitch, "visitor", "hello other"))));
+        for menu in [false, true] {
+            if menu { let _ = a.update(Message::TabMenu(0)); }
+            let name = format!("target/look-tabs-{}-{}-{menu}", look.name(), size.width);
+            let _ = std::fs::remove_file(format!("{name}-tiny-skia.png"));
+            assert!(screen(&a).snapshot(&Theme::Dark).unwrap().matches_image(format!("{name}.png")).unwrap());
+        }
+    }
 }

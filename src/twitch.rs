@@ -44,7 +44,8 @@ impl Twitch {
         self.auth.tokens().await.map(|t| t.account_id).ok_or_else(|| Failure { status: Some(401), message: "Sign in to Twitch first.".into(), unsure: false })
     }
 
-    /// Watches this one channel. The same as `watch_all` with only it.
+    /// Watches this one channel. The same as `watch_all` with only it. The app always uses `watch_all`.
+    #[cfg(test)]
     pub async fn watch(self: Arc<Self>, out: Sender<Event>) {
         let (tagged, mut from) = iced::futures::channel::mpsc::channel(200);
         let forward = async move { let mut out = out; while let Some((_, event)) = from.next().await { if out.send(event).await.is_err() { return; } } };

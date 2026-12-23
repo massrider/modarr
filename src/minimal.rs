@@ -11,13 +11,15 @@ const SMALLER: u32 = 12;
 
 pub fn chat_screen(app: &App) -> El<'_> {
     // Everything that comes and goes sits above the chat, which hangs from the bottom.
-    let mut all = column![bar(app)];
+    let mut all = column![bar(app), crate::view::tabs(app, SIZE, [4, 8])];
     if let Some(find) = &app.find { all = all.push(input("Name or text", find).id("find").on_input(Message::Find)); }
     for p in Platform::ALL { all = all.push(trouble(app, p, flat)); }
     let mut chat = stack![list(app, line)];
     // On top of the chat, not beside it: rows that wrap differently would move under the pointer.
     if app.selected.is_some() && !app.is_small() {
         let card = container(person(app, Some(flat))).padding(1).style(|_| container::background(pal().border));
+        // The whole card takes the pointer, not just its buttons: on a blank part of it the chat would still hold still.
+        let card = iced::widget::mouse_area(card).interaction(iced::mouse::Interaction::Idle);
         chat = chat.push(row![space().width(Fill), card]);
     }
     let (words, tone) = news(app);

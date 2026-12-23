@@ -36,7 +36,29 @@ fn chat_screen(app: &App) -> El<'_> {
     for p in Platform::ALL { left = left.push(trouble(app, p, tool)); }
     let left = left.push(failed(app, tool)).push(list(app, line)).push(status(app)).push(composer(app)).width(Fill).height(Fill);
     let body: El<'_> = if app.is_small() { left.into() } else { row![left, person(app, None)].into() };
-    column![header(app), container(body).height(Fill)].into()
+    column![header(app), tabs(app, 15, [7, 12])].push(container(body).height(Fill)).into()
+}
+
+/// The tab bar: one button for each group of channels, and + for a new one. A dot marks one with new messages.
+pub fn tabs(app: &App, size: u32, pad: [u16; 2]) -> El<'_> {
+    let mut all = Row::new().spacing(2).align_y(Center);
+    for (i, tab) in app.tabs.iter().enumerate() {
+        let open = i == app.open;
+        let mut label = row![].spacing(6).align_y(Center);
+        if tab.unread { label = label.push(container(space().width(7).height(7)).style(|_| container::background(pal().accent).border(Border { radius: 3.5.into(), ..Border::default() }))); }
+        label = label.push(text(tab.name()).size(size).font(if open { BOLD } else { REGULAR }));
+        let pick = button(label).padding(pad).style(segment(open)).on_press(if open { Message::TabMenu(i) } else { Message::OpenTab(i) });
+        all = all.push(mouse_area(pick).on_right_press(Message::TabMenu(i)));
+        if open { all = all.push(button(text("…").size(size)).padding(pad).style(bare).on_press(Message::TabMenu(i))); }
+    }
+    all = all.push(button(text("+").font(BOLD).size(size)).padding(pad).style(bare).on_press(Message::AddTab));
+    let mut bar = column![all.wrap()];
+    if let Some(i) = app.menu {
+        let mut menu = row![button(text("Channels…").size(size)).padding(pad).style(bare).on_press(Message::Open(Screen::Settings))].spacing(8).align_y(Center);
+        if app.tabs.len() > 1 { menu = menu.push(button(text("Close tab").size(size)).padding(pad).style(bare).on_press(Message::CloseTab(i))); }
+        bar = bar.push(menu);
+    }
+    container(bar.spacing(2)).padding([3, 6]).width(Fill).style(|_| container::background(pal().panel)).into()
 }
 
 fn header(app: &App) -> El<'_> {
@@ -183,7 +205,7 @@ pub fn ban(app: &App) -> El<'_> {
 
 /// What just happened, and whether it needs attention.
 pub fn news(app: &App) -> (String, Color) {
-    match (app.waiting.len(), &app.said) {
+    match (app.current().waiting.len(), &app.said) {
         (_, (said, true)) => (said.clone(), pal().notice),
         (0, (said, false)) => (said.clone(), pal().muted),
         (1, _) => ("1 new message waiting".into(), pal().muted),
@@ -300,8 +322,8 @@ fn settings(app: &App) -> El<'_> {
     let emotes = choice("Emotes", what, tone, Motion::ALL.map(|m| (m.name(), app.emotes.motion == m, Message::Motion(m))));
     let done = button(text(if first { "Open chat" } else { "Done" }).font(BOLD)).padding([12, 24]).style(primary).on_press(Message::Open(Screen::Chat));
     let left = DAILY_UNITS.saturating_sub(app.units) / 200;
-    let youtube = section(app, Platform::YouTube, "youtube.com/@name", Field::YouTubeChannel, &app.fields.youtube,
-        if app.link(Platform::YouTube).account.is_some() { format!("Enough left today for about {left} bans or timeouts. This counts only what this app used.") }
+    let youtube = section(app, Platform::YouTube, "youtube.com/@name", Field::YouTubeChannel, app.typed(Platform::YouTube),
+        if app.account(Platform::YouTube).name.is_some() { format!("Enough left today for about {left} bans or timeouts. This counts only what this app used.") }
         else { "Chat works without signing in. Sign in to delete, time out and ban.".into() });
     let secret = if app.has_google_secret() { "Saved. Enter a new one to replace it." } else { "Needed once, to sign in" };
     let twitch_app = column![
@@ -317,10 +339,12 @@ fn settings(app: &App) -> El<'_> {
             labelled("Client secret", input(secret, &app.fields.google_secret).secure(true).on_input(|t| Message::Edit(Field::GoogleSecret, t)).into()),
         ].spacing(12),
     ].spacing(8);
-    let twitch = section(app, Platform::Twitch, "Channel name", Field::TwitchChannel, &app.fields.twitch, if app.link(Platform::Twitch).account.is_some() { String::new() } else { "Sign in to read and moderate Twitch chat.".into() });
+    let twitch = section(app, Platform::Twitch, "Channel name", Field::TwitchChannel, app.typed(Platform::Twitch), if app.account(Platform::Twitch).name.is_some() { String::new() } else { "Sign in to read and moderate Twitch chat.".into() });
     let rule = || container(space().width(Fill).height(1)).style(|_| container::background(pal().border));
     let about = row![text(format!("Modarr {VERSION}")).color(pal().muted), space().width(Fill), update(app)].align_y(Center);
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(emotes).push(rule()).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
+    // The channel boxes are the open tab's.
+    let which = (app.tabs.len() > 1).then(|| text(format!("Channels of tab {} of {}: {}", app.open + 1, app.tabs.len(), app.current().name())).font(BOLD));
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 
@@ -331,14 +355,15 @@ fn section<'a>(app: &'a App, p: Platform, hint: &'a str, field: Field, value: &'
         labelled("Channel", input(hint, value).on_input(move |t| Message::Edit(field, t)).on_submit(Message::Connect(p)).into()),
         button(text(if matches!(link.state, State::Off | State::Ended | State::Problem) { "Connect" } else { "Reconnect" })).padding([12, 18]).style(control).on_press(Message::Connect(p)),
     ].spacing(10).align_y(iced::Bottom);
-    let who = match &link.account { Some(name) => format!("Signed in as {name}."), None => "Not signed in.".into() };
+    let account = app.account(p);
+    let who = match &account.name { Some(name) => format!("Signed in as {name}."), None => "Not signed in.".into() };
     let mut sign = row![text(who).width(Fill)].spacing(10).align_y(Center);
-    sign = match link.account {
+    sign = match account.name {
         Some(_) => sign.push(tool("Sign out", Message::SignOut(p))).push(tool("Sign in again", Message::SignIn(p))),
         None => sign.push(button(text(format!("Sign in to {}", p.name())).font(BOLD)).padding([11, 18]).style(primary).on_press(Message::SignIn(p))),
     };
     let mut all = column![text(p.name()).font(BOLD).size(20).color(tint(p)), row![dot(link.state), text(state).color(pal().muted)].spacing(8).align_y(Center), channel, sign].spacing(10);
-    if let Some(note) = &link.signing { all = all.push(text(note).color(pal().notice)); }
+    if let Some(note) = &account.signing { all = all.push(text(note).color(pal().notice)); }
     if !why.is_empty() { all = all.push(text(why).size(14).color(pal().muted)); }
     all.into()
 }

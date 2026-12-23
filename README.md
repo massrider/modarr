@@ -35,6 +35,7 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 ## Features
 
 - Twitch and YouTube chat in one list
+- Tabs for more channels: each tab is one Twitch and one YouTube channel, and tabs you aren't looking at keep reading and show a dot when something new arrives
 - Delete messages, time people out for 1 minute to 24 hours, or ban them
 - Bans need a short hold, so a stray click never bans anyone
 - See someone's recent messages, your notes on them and what you did before
