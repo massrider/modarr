@@ -45,7 +45,9 @@ fn room(platform: Platform) -> Room {
 fn select(a: &mut App, p: Platform, id: &str) { let _ = a.update(Message::Select((p, id.into()))); }
 fn screen(a: &App) -> Simulator<'_, Message> { Simulator::with_size(settings(), a.size, view(a)) }
 fn click(a: &mut App, label: &str) {
-    let mut ui = screen(a);
+    // Settings scrolls: tall enough that every part of it is in view, as it would be after scrolling.
+    let size = if a.screen == Screen::Settings { Size::new(a.size.width, a.size.height.max(3000.0)) } else { a.size };
+    let mut ui = Simulator::with_size(settings(), size, view(a));
     ui.click(label).unwrap_or_else(|e| panic!("no {label}: {e:?}"));
     let messages: Vec<_> = ui.into_messages().collect();
     for m in messages { let _ = a.update(m); }
@@ -524,10 +526,13 @@ fn emotes_can_stand_still_or_be_words_and_that_is_remembered() {
     let path = std::env::temp_dir().join(format!("modarr-emotes-{}.db", std::process::id()));
     let open = || { let mut a = App::new(Store::open(&path).unwrap(), Arc::new(MemoryVault::default()), None); let _ = a.update(Message::Resized(FULL)); a };
     assert_eq!(open().emotes.motion, Motion::Moving);
-    for (label, motion) in [("Still", Motion::Still), ("Moving", Motion::Moving), ("Off", Motion::Off)] {
+    for (label, motion) in [("Still", Motion::Still), ("Moving", Motion::Moving)] {
         click(&mut open(), label);
         assert_eq!(open().emotes.motion, motion);
     }
+    // Settings has other "Off" buttons above this one.
+    let _ = open().update(Message::Motion(Motion::Off));
+    assert_eq!(open().emotes.motion, Motion::Off);
     let mut a = open();
     with_emotes(&mut a);
     assert_eq!(a.emotes.pieces(&chat("x", Platform::Twitch, "u", "so Wide")).len(), 1);
@@ -852,7 +857,7 @@ fn a_channel_going_live_rings_once_and_only_when_asked() {
     assert!(a.live_alert);
     net(&mut a, status(Platform::Twitch, State::Offline));
     net(&mut a, status(Platform::Twitch, State::Live));
-    assert_eq!((rang(), a.said.0.as_str()), (1, "host is live on Twitch."));
+    assert_eq!((rang(), a.said.0.as_str(), a.said.1), (1, "host is live on Twitch.", true));
     net(&mut a, status(Platform::Twitch, State::Live));
     assert_eq!(rang(), 1, "still live is not news");
     net(&mut a, status(Platform::YouTube, State::Connecting));
@@ -871,7 +876,11 @@ fn closing_the_window_can_keep_modarr_running() {
     click(&mut a, "Keep running");
     assert!(a.close_keeps);
     let _ = a.update(Message::Close(id));
-    assert!(a.said.0.contains("still running"), "{}", a.said.0);
+    assert_eq!((a.said.0.contains("kept running"), a.said.1), (true, true), "stands out when the window comes back: {}", a.said.0);
+    let _ = a.update(Message::Dismiss);
+    a.said = ("something else".into(), false);
+    let _ = a.update(Message::Close(id));
+    assert_eq!(a.said.0, "something else", "said once, not at every close");
     // The way out is on the same page.
     screen(&a).click("Quit Modarr").unwrap();
 }
@@ -886,4 +895,14 @@ fn a_twitch_client_secret_is_kept_in_the_vault() {
     let _ = a.update(Message::Open(Screen::Chat));
     assert!(a.has_twitch_secret());
     assert!(a.fields.twitch_secret.is_empty(), "not left in the box");
+}
+
+#[test]
+fn ctrl_f_opens_find_and_keeps_what_was_typed() {
+    let mut a = app(FULL);
+    let _ = a.update(Message::FindKey);
+    assert_eq!(a.find.as_deref(), Some(""));
+    let _ = a.update(Message::Find("moth".into()));
+    let _ = a.update(Message::FindKey);
+    assert_eq!(a.find.as_deref(), Some("moth"), "a second Ctrl+F goes back to it, it does not close it");
 }

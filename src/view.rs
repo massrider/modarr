@@ -50,6 +50,8 @@ pub fn tabs(app: &App, size: u32, pad: [u16; 2]) -> El<'_> {
         let mut label = row![].spacing(6).align_y(Center);
         if tab.unread { label = label.push(container(space().width(7).height(7)).style(|_| container::background(pal().accent).border(Border { radius: 3.5.into(), ..Border::default() }))); }
         label = label.push(text(tab.name()).size(size).font(if open { BOLD } else { REGULAR }));
+        // Red as on the channel row: a stream in this tab is on.
+        if tab.links.iter().any(|l| l.state == State::Live) { label = label.push(container(space().width(7).height(7)).style(|_| container::background(pal().live).border(Border { radius: 3.5.into(), ..Border::default() }))); }
         if closable { label = label.push(button(text("×").size(size).color(pal().muted)).padding([0, 2]).style(bare).on_press(Message::CloseTab(i))); }
         let pick = button(label).padding(pad).style(segment(open)).on_press(if open { Message::TabChannels(i) } else { Message::OpenTab(i) });
         all = all.push(mouse_area(pick).on_right_press(Message::TabChannels(i)));
@@ -356,7 +358,7 @@ fn settings(app: &App) -> El<'_> {
         [("Ask first", !app.auto_update, Message::AutoUpdate(false)), ("Automatic", app.auto_update, Message::AutoUpdate(true))]);
     let channel = choice("Update channel", "Stable bundles changes into bigger releases. Nightly gets each small change as soon as it is out. Going back to Stable waits for the next stable release.".into(), pal().muted,
         crate::update::Channel::ALL.map(|c| (c.name(), app.channel == c, Message::Channel(c))));
-    let closing = choice("Closing the window", "Keep running puts Modarr on the taskbar, where it keeps reading chat. Quit it with the button below.".into(), pal().muted,
+    let closing = choice("Closing the window", "With Keep running, the window's × only minimizes Modarr to the taskbar, and chat keeps being read. To close it then, use Quit Modarr at the bottom of this page.".into(), pal().muted,
         [("Quit", !app.close_keeps, Message::CloseKeeps(false)), ("Keep running", app.close_keeps, Message::CloseKeeps(true))]);
     let startup = choice("Start with Windows", "Opens on the taskbar when you sign in to Windows.".into(), pal().muted,
         [("Off", !app.starts_with_windows, Message::StartWithWindows(false)), ("On", app.starts_with_windows, Message::StartWithWindows(true))]);
@@ -366,7 +368,13 @@ fn settings(app: &App) -> El<'_> {
     let about = row![text(format!("Modarr {VERSION}")).color(pal().muted), space().width(Fill), update(app), quit].spacing(12).align_y(Center);
     // The channel boxes are the open tab's.
     let which = (app.tabs.len() > 1).then(|| text(format!("Channels of tab {} of {}: {}", app.open + 1, app.tabs.len(), app.current().name())).font(BOLD));
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(light).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(closing).push(startup).push(alert).push(rule()).push(updates).push(channel).push(about).spacing(22).max_width(760);
+    let heading = |words| text(words).font(BOLD).size(22);
+    // What people come back for first; what they set once further down.
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install)
+        .push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule())
+        .push(heading("Running in the background")).push(closing).push(startup).push(alert).push(rule())
+        .push(heading("Appearance")).push(layout).push(theme).push(light).push(emotes).push(rule())
+        .push(updates).push(channel).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 
@@ -398,7 +406,9 @@ fn themes(app: &App) -> El<'_> {
     let mut tools = row![tool("Import theme", Message::ImportSkin), tool("Save as file", Message::SaveSkin)].spacing(8);
     if app.skin.name != BUILT_IN { tools = tools.push(tool("Remove", Message::RemoveSkin)); }
     let what = "Colours, and the font and size of the chat. A theme is a file: save this one, change it in any text editor, and import it or share it.";
-    let mut all = column![row![column![text("Theme").font(BOLD), text(what).size(14).color(pal().muted)].spacing(4).width(Fill), tools].spacing(12).align_y(Center), answers].spacing(10);
+    let mut all = column![row![column![text("Theme").font(BOLD), text(what).size(14).color(pal().muted)].spacing(4).width(Fill), tools].spacing(12).align_y(Center)].spacing(10);
+    // With only the built-in theme there is nothing to choose between.
+    if !app.skins.is_empty() { all = all.push(answers); }
     if let Some(note) = &app.skin_note { all = all.push(text(note).size(14).color(pal().notice)); }
     all.into()
 }

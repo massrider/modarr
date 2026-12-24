@@ -44,7 +44,7 @@ fn bar(app: &App) -> El<'_> {
         _ => {}
     }
     let (size, resize) = if small { ("Full", FULL) } else { ("Small", SMALL) };
-    let on_top = button(text(if small { "Top" } else { "On top" }).size(SIZE)).padding(pad).style(segment(app.pinned)).on_press(Message::TogglePin);
+    let on_top = button(text(if small { "Top" } else { "On top" }).size(SIZE)).padding(pad).style(move |t, s| iced::widget::button::Style { text_color: bare(t, s).text_color, ..segment(app.pinned)(t, s) }).on_press(Message::TogglePin);
     top = top.push(on_top).push(flat(size, Message::Resize(resize))).push(flat("Settings", Message::Open(Screen::Settings)));
     let mut platforms = row![].align_y(Center);
     for p in Platform::ALL {

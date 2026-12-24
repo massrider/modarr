@@ -58,6 +58,8 @@ pub enum Message {
     Act(Action), Acted { room: Room, action: Action, struck: Vec<Key>, result: Outcome<Option<String>> },
     TogglePin, ToggleShow(Platform), ToggleFind, Find(String), Resize(Size), Open(Screen), Look(Look),
     Motion(Motion), Emotes(Arrived), Opened(window::Id), Scale(f32),
+    /// Ctrl+F: opens Find, or goes back to it.
+    FindKey,
     ToggleTarget(Platform), Draft(String), Send, Sent { platform: Platform, text: String, result: Outcome<()> },
     Tab(Tab), NoteDraft(String), SaveNote, DeleteNote(i64),
     Edit(Field, String), Connect(Platform), SignIn(Platform), Code(Outcome<Code>), SignedIn(Platform, Outcome<String>), SignOut(Platform), SignedOut(Platform, Outcome<()>),
@@ -223,6 +225,7 @@ pub struct App {
     pub start_minimized: bool,
     /// Plays Windows' notification sound. Tests swap it out.
     pub chime: fn(),
+    told_running: bool,
 }
 
 /// What the person should know about a theme: the theme loads as it was made, even when it is hard to read.
@@ -284,7 +287,7 @@ impl App {
             screen: if first { Screen::Settings } else { Screen::Chat }, look, skin_note: note(&skin), iced_theme: skin.iced(), skin, skins, brightness, system_light: false, emotes: Emotes::new(motion), find: None, draft: String::new(),
             said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, auto_update, channel, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
-            close_keeps, starts_with_windows: starts_with_windows(), live_alert, start_minimized: false, chime,
+            close_keeps, starts_with_windows: starts_with_windows(), live_alert, start_minimized: false, chime, told_running: false,
         };
         for i in 0..app.tabs.len() { for platform in Platform::ALL { app.connect(i, platform); } }
         app.emotes.show(app.tabs[open].ids.clone());
@@ -441,6 +444,7 @@ impl App {
             for t in &mut self.tabs { t.connected[0].clear(); }
         }
         self.fields.twitch_secret.clear();
+        let saved = match (twitch_secret.is_empty(), secret.is_empty()) { (false, false) => "Saved both client secrets.", (false, true) => "Saved the Twitch client secret.", (true, false) => "Saved the Google client secret.", _ => "" };
         if !secret.is_empty() { self.vault.save(GOOGLE_SECRET, Some(&secret))?; }
         if !secret.is_empty() || google_id != self.youtube_auth.client_id {
             self.youtube_auth = Arc::new(google(google_id, &self.vault));
@@ -448,6 +452,7 @@ impl App {
             for t in &mut self.tabs { t.connected[1].clear(); }
         }
         self.fields.google_secret.clear();
+        if !saved.is_empty() { self.say(saved); }
         Ok(())
     }
 
@@ -792,6 +797,11 @@ impl App {
                 self.find = if self.find.is_some() { None } else { Some(String::new()) };
                 if self.find.is_some() { return iced::widget::operation::focus("find"); }
             }
+            Message::FindKey => {
+                if self.screen != Screen::Chat { return Task::none(); }
+                self.find.get_or_insert_default();
+                return iced::widget::operation::focus("find");
+            }
             Message::Find(text) => self.find = Some(text),
             Message::Open(Screen::Chat) => self.leave_connections(),
             Message::Open(screen) => self.screen = screen,
@@ -931,7 +941,8 @@ impl App {
                 return self.leave(Some((exe, version)));
             },
             Message::Close(id) if self.close_keeps => {
-                self.say("Modarr is still running, on the taskbar. To quit it, use Quit Modarr in Settings.");
+                // Once is enough: it is there when the window comes back.
+                if !std::mem::replace(&mut self.told_running, true) { self.hint("Modarr kept running when you closed the window. To close it, use Quit Modarr in Settings."); }
                 return window::minimize(id, true);
             }
             Message::Close(_) | Message::Quit => return self.leave(None),
@@ -983,7 +994,11 @@ impl App {
             let (tab, run) = (t.id, t.links[1].run);
             Subscription::run_with(YouTubeWatch { tab, run, youtube }, listen_youtube).with((tab, run)).map(|((tab, run), event)| Message::Net(Source::YouTube { tab, run }, event))
         }));
-        let keys = keyboard::listen().filter_map(|e| matches!(e, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }).then_some(Message::Escape));
+        let keys = keyboard::listen().filter_map(|e| match e {
+            keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. } => Some(Message::Escape),
+            keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. } if modifiers.command() && c.eq_ignore_ascii_case("f") => Some(Message::FindKey),
+            _ => None,
+        });
         let hold = if self.hold.is_some() { time::every(Duration::from_millis(16)).map(|_| Message::Frame) } else { Subscription::none() };
         Subscription::batch(youtube.chain([
             twitch,
@@ -1012,7 +1027,7 @@ impl App {
     }
     fn alert(&mut self, news: String) -> Task<Message> {
         if !self.live_alert { return Task::none(); }
-        self.say(news);
+        self.hint(news);
         (self.chime)();
         // Flashes the taskbar button until Modarr is looked at. Nothing happens if it already is.
         window::latest().and_then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational)))
