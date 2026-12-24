@@ -144,7 +144,7 @@ fn ask(words: &str, style: MESSAGEBOX_STYLE) -> windows::Win32::UI::WindowsAndMe
 /// Asks what may go, then removes it. `forget` deletes the history, the settings and the sign-ins.
 pub fn uninstall(is_running: bool, forget: impl FnOnce() -> Outcome<()>) {
     if !is_installed() { return; }
-    if is_running { ask("Modarr is still open. Quit it (Settings > Quit Modarr), then uninstall it again.", MB_ICONINFORMATION); return; }
+    if is_running { ask("Modarr is still open. Quit it (right-click its icon by the clock, then Quit Modarr), then uninstall it again.", MB_ICONINFORMATION); return; }
     let answer = ask("Also delete your chat history, notes, settings and sign-ins from this PC?\n\nYes: delete everything\nNo: remove only the app, and keep them for next time\nCancel: keep Modarr",
         MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
     if answer == IDCANCEL { return; }

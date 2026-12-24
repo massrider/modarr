@@ -7,6 +7,8 @@ mod emotes;
 mod files;
 #[cfg(windows)]
 mod install;
+#[cfg(windows)]
+mod tray;
 mod line;
 mod minimal;
 mod model;
@@ -90,9 +92,7 @@ fn boot() -> (App, Task<Message>) {
         Ok(store) => (store, None),
         Err(e) => (store::Store::in_memory(), Some(format!("History and notes will not be saved: {e}"))),
     };
-    let mut app = App::new(store, vault(), problem);
-    app.start_minimized = std::env::args().any(|a| a == app::MINIMIZED);
-    (app, Task::batch(FONTS.map(|f| iced::font::load(f).map(|_| Message::Fonts)).into_iter().chain([Task::done(Message::LookForUpdate(false)), iced::system::theme().map(Message::SystemTheme)])))
+    (App::new(store, vault(), problem), Task::batch(FONTS.map(|f| iced::font::load(f).map(|_| Message::Fonts)).into_iter().chain([Task::done(Message::LookForUpdate(false)), iced::system::theme().map(Message::SystemTheme)])))
 }
 
 /// Windows looks for system files such as dwmapi.dll beside the .exe first. People run Modarr from
@@ -131,7 +131,12 @@ fn main() -> iced::Result {
     }
     match lock {
         Claim::Mine(_) => {}
-        Claim::Taken => return Ok(()),
+        // Opened again from the Start menu while it sits in the tray: the copy that runs shows itself.
+        Claim::Taken => {
+            #[cfg(windows)]
+            tray::wake_running();
+            return Ok(());
+        }
         Claim::Unknown => {
             #[cfg(windows)]
             install::tell("Modarr could not make sure that it is open only once, so it did not start. Two copies would sign each other out of Twitch. Windows did not let it write to its own folder or to the folder for temporary files.");
@@ -150,7 +155,10 @@ fn main() -> iced::Result {
             size: app::FULL, min_size: Some((380.0, 420.0).into()),
             icon: window::icon::from_rgba(ICON.to_vec(), 64, 64).ok(),
             // Closing waits for a sign-in renewal under way. See `App::leave`.
-            exit_on_close_request: false, ..window::Settings::default()
+            exit_on_close_request: false,
+            // Started by Windows at sign-in: straight to the tray.
+            visible: !std::env::args().any(|a| a == app::MINIMIZED),
+            ..window::Settings::default()
         })
         .run()
 }

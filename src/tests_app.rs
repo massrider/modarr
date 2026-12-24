@@ -847,13 +847,13 @@ fn a_channel_going_live_rings_once_and_only_when_asked() {
     let rang = || RANG.load(Ordering::SeqCst);
     // Tall enough for the whole Settings page.
     let mut a = app(Size::new(FULL.width, 3000.0));
-    a.chime = || { RANG.fetch_add(1, Ordering::SeqCst); };
+    a.notify = |_| { RANG.fetch_add(1, Ordering::SeqCst); };
     let status = |platform, state| Event::Status { platform, state, detail: String::new() };
     net(&mut a, status(Platform::Twitch, State::Offline));
     net(&mut a, status(Platform::Twitch, State::Live));
     assert_eq!(rang(), 0, "off until turned on");
     click(&mut a, "Settings");
-    click(&mut a, "Sound and flash");
+    click(&mut a, "Notify me");
     assert!(a.live_alert);
     net(&mut a, status(Platform::Twitch, State::Offline));
     net(&mut a, status(Platform::Twitch, State::Live));
@@ -876,7 +876,7 @@ fn closing_the_window_can_keep_modarr_running() {
     click(&mut a, "Keep running");
     assert!(a.close_keeps);
     let _ = a.update(Message::Close(id));
-    assert_eq!((a.said.0.contains("kept running"), a.said.1), (true, true), "stands out when the window comes back: {}", a.said.0);
+    assert_eq!((a.said.0.contains("in the tray"), a.said.1), (true, true), "stands out when the window comes back: {}", a.said.0);
     let _ = a.update(Message::Dismiss);
     a.said = ("something else".into(), false);
     let _ = a.update(Message::Close(id));

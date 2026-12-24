@@ -69,8 +69,10 @@ pub enum Message {
     /// Closing, by the window's own button or to start a new version. `Leave` comes once no sign-in is
     /// being renewed, and starts the new version (where it is, and which) if there is one.
     Close(window::Id), Leave(Option<(std::path::PathBuf, String)>),
-    /// Quit Modarr in Settings: the one way out when closing the window keeps it running.
+    /// Quit Modarr, in Settings or on the tray icon.
     Quit,
+    /// Brings the window back from the tray.
+    Show,
     /// What the window's close button does: true keeps Modarr running, minimized on the taskbar.
     CloseKeeps(bool), StartWithWindows(bool),
     /// A sound and a flashing taskbar button when a channel goes from offline to live.
@@ -221,10 +223,8 @@ pub struct App {
     /// Read from Windows, which keeps the list of what starts with it.
     pub starts_with_windows: bool,
     pub live_alert: bool,
-    /// Started by Windows at sign-in, so the window goes to the taskbar as soon as it is open.
-    pub start_minimized: bool,
-    /// Plays Windows' notification sound. Tests swap it out.
-    pub chime: fn(),
+    /// Plays Windows' notification sound and shows the news as a Windows notification. Tests swap it out.
+    pub notify: fn(&str),
     told_running: bool,
 }
 
@@ -287,7 +287,7 @@ impl App {
             screen: if first { Screen::Settings } else { Screen::Chat }, look, skin_note: note(&skin), iced_theme: skin.iced(), skin, skins, brightness, system_light: false, emotes: Emotes::new(motion), find: None, draft: String::new(),
             said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, auto_update, channel, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
-            close_keeps, starts_with_windows: starts_with_windows(), live_alert, start_minimized: false, chime, told_running: false,
+            close_keeps, starts_with_windows: starts_with_windows(), live_alert, notify, told_running: false,
         };
         for i in 0..app.tabs.len() { for platform in Platform::ALL { app.connect(i, platform); } }
         app.emotes.show(app.tabs[open].ids.clone());
@@ -859,11 +859,11 @@ impl App {
             Message::SystemTheme(mode) => { self.system_light = mode == iced::theme::Mode::Light; self.rebright(); }
             Message::Motion(motion) => { self.emotes.motion = motion; self.emotes.stale = true; let saved = self.store.set("emotes", motion.name()); self.kept(saved); }
             Message::Emotes(arrived) => { let hold = self.holding_still(); self.emotes.arrive(arrived, hold); }
-            Message::Opened(id) => {
-                let scale = window::scale_factor(id).map(Message::Scale);
-                if std::mem::take(&mut self.start_minimized) { return Task::batch([scale, window::minimize(id, true)]); }
-                return scale;
-            }
+            Message::Opened(id) => return window::scale_factor(id).map(Message::Scale),
+            // From the tray icon, its notification, or a second copy that was started.
+            Message::Show => return window::latest().and_then(|id| Task::batch([
+                window::set_mode(id, window::Mode::Windowed), window::minimize(id, false), window::gain_focus(id),
+            ])),
             Message::Scale(scale) => self.emotes.rescale(scale),
             Message::Draft(text) => self.draft = text,
             Message::Send => return self.send(),
@@ -942,8 +942,8 @@ impl App {
             },
             Message::Close(id) if self.close_keeps => {
                 // Once is enough: it is there when the window comes back.
-                if !std::mem::replace(&mut self.told_running, true) { self.hint("Modarr kept running when you closed the window. To close it, use Quit Modarr in Settings."); }
-                return window::minimize(id, true);
+                if !std::mem::replace(&mut self.told_running, true) { self.hint("Modarr kept running in the tray by the clock. To close it, right-click its icon there and pick Quit Modarr."); }
+                return window::set_mode(id, window::Mode::Hidden);
             }
             Message::Close(_) | Message::Quit => return self.leave(None),
             Message::CloseKeeps(on) => {
@@ -960,9 +960,9 @@ impl App {
                 Ok(()) => self.starts_with_windows = on,
                 Err(e) => self.warn(format!("Could not change whether Modarr starts with Windows. {}", e.message)),
             },
-            Message::Leave(None) => return iced::exit(),
+            Message::Leave(None) => { untray(); return iced::exit(); }
             Message::Leave(Some((exe, version))) => match update::start(&exe, &version) {
-                Ok(()) => return iced::exit(),
+                Ok(()) => { untray(); return iced::exit(); }
                 // It is in place all the same, so Restart can try again.
                 Err(e) => { self.warn(e.message); self.update = Update::Installed { version, exe }; }
             },
@@ -1005,6 +1005,7 @@ impl App {
             time::every(LOOK_FOR_UPDATE_EVERY).map(|_| Message::LookForUpdate(false)),
             iced::system::theme_changes().map(Message::SystemTheme),
             window::close_requests().map(Message::Close),
+            tray(),
             window::resize_events().map(|(_, size)| Message::Resized(size)), keys, hold,
             // Emotes are drawn at the exact size of the screen's pixels.
             window::events().filter_map(|(id, event)| match event { window::Event::Opened { .. } | window::Event::Rescaled(_) => Some(Message::Opened(id)), _ => None }),
@@ -1027,8 +1028,8 @@ impl App {
     }
     fn alert(&mut self, news: String) -> Task<Message> {
         if !self.live_alert { return Task::none(); }
+        (self.notify)(&news);
         self.hint(news);
-        (self.chime)();
         // Flashes the taskbar button until Modarr is looked at. Nothing happens if it already is.
         window::latest().and_then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational)))
     }
@@ -1048,13 +1049,34 @@ fn starts_with_windows() -> bool { crate::install::starts_with_windows() }
 #[cfg(windows)]
 fn start_with_windows(on: bool) -> Outcome<()> { crate::install::start_with_windows(on) }
 #[cfg(windows)]
-fn chime() { crate::install::chime() }
+fn notify(news: &str) { crate::install::chime(); crate::tray::notify("Modarr", news); }
+#[cfg(windows)]
+fn untray() { crate::tray::remove() }
+#[cfg(windows)]
+fn tray() -> Subscription<Message> {
+    fn clicks() -> impl iced::futures::Stream<Item = Message> {
+        stream::channel(10, async |mut out| {
+            use iced::futures::{SinkExt, StreamExt};
+            let (to_us, mut clicks) = iced::futures::channel::mpsc::unbounded();
+            crate::tray::start(to_us);
+            while let Some(click) = clicks.next().await {
+                let message = match click { crate::tray::Click::Open => Message::Show, crate::tray::Click::Quit => Message::Quit };
+                if out.send(message).await.is_err() { return; }
+            }
+        })
+    }
+    Subscription::run(clicks)
+}
 #[cfg(not(windows))]
 fn starts_with_windows() -> bool { false }
 #[cfg(not(windows))]
 fn start_with_windows(_: bool) -> Outcome<()> { Err(Failure::new("Only Windows has this.")) }
 #[cfg(not(windows))]
-fn chime() {}
+fn notify(_: &str) {}
+#[cfg(not(windows))]
+fn untray() {}
+#[cfg(not(windows))]
+fn tray() -> Subscription<Message> { Subscription::none() }
 #[cfg(not(windows))]
 fn can_install() -> bool { false }
 #[cfg(not(windows))]

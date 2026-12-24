@@ -358,12 +358,12 @@ fn settings(app: &App) -> El<'_> {
         [("Ask first", !app.auto_update, Message::AutoUpdate(false)), ("Automatic", app.auto_update, Message::AutoUpdate(true))]);
     let channel = choice("Update channel", "Stable bundles changes into bigger releases. Nightly gets each small change as soon as it is out. Going back to Stable waits for the next stable release.".into(), pal().muted,
         crate::update::Channel::ALL.map(|c| (c.name(), app.channel == c, Message::Channel(c))));
-    let closing = choice("Closing the window", "With Keep running, the window's × only minimizes Modarr to the taskbar, and chat keeps being read. To close it then, use Quit Modarr at the bottom of this page.".into(), pal().muted,
+    let closing = choice("Closing the window", "With Keep running, the window's × puts Modarr in the tray by the clock, where chat keeps being read. Click its icon there to open it, right-click it to quit.".into(), pal().muted,
         [("Quit", !app.close_keeps, Message::CloseKeeps(false)), ("Keep running", app.close_keeps, Message::CloseKeeps(true))]);
-    let startup = choice("Start with Windows", "Opens on the taskbar when you sign in to Windows.".into(), pal().muted,
+    let startup = choice("Start with Windows", "Starts in the tray when you sign in to Windows.".into(), pal().muted,
         [("Off", !app.starts_with_windows, Message::StartWithWindows(false)), ("On", app.starts_with_windows, Message::StartWithWindows(true))]);
-    let alert = choice("Go-live alert", "Windows' notification sound and a flashing taskbar button when a channel goes live.".into(), pal().muted,
-        [("Off", !app.live_alert, Message::LiveAlert(false)), ("Sound and flash", app.live_alert, Message::LiveAlert(true))]);
+    let alert = choice("Go-live alert", "A Windows notification with a sound when a channel goes live, even while Modarr is in the tray.".into(), pal().muted,
+        [("Off", !app.live_alert, Message::LiveAlert(false)), ("Notify me", app.live_alert, Message::LiveAlert(true))]);
     let quit = button(text("Quit Modarr").font(BOLD)).padding([9, 18]).style(control).on_press(Message::Quit);
     let about = row![text(format!("Modarr {VERSION}")).color(pal().muted), space().width(Fill), update(app), quit].spacing(12).align_y(Center);
     // The channel boxes are the open tab's.

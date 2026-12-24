@@ -47,8 +47,8 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 - Light, dark, or the same as Windows
 - Themes you can make and share: colours, and the font and size of the chat
 - Small window that can stay on top of your game
-- Starts with Windows if you like, and can keep running on the taskbar when you close the window
-- A sound and a flashing taskbar button when a channel goes live
+- Sits in the tray by the clock if you like, and can start with Windows
+- A Windows notification and a sound when a channel goes live
 - One-click updates, installed only if they are signed by Modarr's maker
 
 <div align="center">
