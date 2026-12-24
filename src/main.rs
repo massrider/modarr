@@ -56,7 +56,7 @@ fn forget() -> model::Outcome<()> {
     if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
         let _ = runtime.block_on(async { tokio::join!(twitch.sign_out(), youtube.sign_out()) });
     }
-    for name in model::Platform::ALL.map(model::Platform::key).into_iter().chain([app::GOOGLE_SECRET]) { vault().save(name, None)?; }
+    for name in model::Platform::ALL.map(model::Platform::key).into_iter().chain([app::GOOGLE_SECRET, app::TWITCH_SECRET]) { vault().save(name, None)?; }
     fs::remove_dir_all(folder()).map_err(|e| model::Failure::new(format!("Could not delete the history: {e}")))
 }
 
@@ -90,7 +90,9 @@ fn boot() -> (App, Task<Message>) {
         Ok(store) => (store, None),
         Err(e) => (store::Store::in_memory(), Some(format!("History and notes will not be saved: {e}"))),
     };
-    (App::new(store, vault(), problem), Task::batch(FONTS.map(|f| iced::font::load(f).map(|_| Message::Fonts)).into_iter().chain([Task::done(Message::LookForUpdate(false)), iced::system::theme().map(Message::SystemTheme)])))
+    let mut app = App::new(store, vault(), problem);
+    app.start_minimized = std::env::args().any(|a| a == app::MINIMIZED);
+    (app, Task::batch(FONTS.map(|f| iced::font::load(f).map(|_| Message::Fonts)).into_iter().chain([Task::done(Message::LookForUpdate(false)), iced::system::theme().map(Message::SystemTheme)])))
 }
 
 /// Windows looks for system files such as dwmapi.dll beside the .exe first. People run Modarr from

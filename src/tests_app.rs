@@ -833,3 +833,57 @@ fn a_check_for_the_old_update_channel_is_dropped_after_a_switch() {
     let _ = a.update(Message::Newest(false, Channel::Stable, Ok(None)));
     assert_eq!(a.update, Update::Newest);
 }
+
+/// The alert is for a channel going live, not for Modarr connecting to one that already is.
+#[test]
+fn a_channel_going_live_rings_once_and_only_when_asked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RANG: AtomicUsize = AtomicUsize::new(0);
+    let rang = || RANG.load(Ordering::SeqCst);
+    // Tall enough for the whole Settings page.
+    let mut a = app(Size::new(FULL.width, 3000.0));
+    a.chime = || { RANG.fetch_add(1, Ordering::SeqCst); };
+    let status = |platform, state| Event::Status { platform, state, detail: String::new() };
+    net(&mut a, status(Platform::Twitch, State::Offline));
+    net(&mut a, status(Platform::Twitch, State::Live));
+    assert_eq!(rang(), 0, "off until turned on");
+    click(&mut a, "Settings");
+    click(&mut a, "Sound and flash");
+    assert!(a.live_alert);
+    net(&mut a, status(Platform::Twitch, State::Offline));
+    net(&mut a, status(Platform::Twitch, State::Live));
+    assert_eq!((rang(), a.said.0.as_str()), (1, "host is live on Twitch."));
+    net(&mut a, status(Platform::Twitch, State::Live));
+    assert_eq!(rang(), 1, "still live is not news");
+    net(&mut a, status(Platform::YouTube, State::Connecting));
+    net(&mut a, status(Platform::YouTube, State::Live));
+    assert_eq!(rang(), 1, "connecting to a stream that is already on stays quiet");
+    net(&mut a, status(Platform::YouTube, State::Waiting));
+    net(&mut a, status(Platform::YouTube, State::Live));
+    assert_eq!(rang(), 2);
+}
+
+#[test]
+fn closing_the_window_can_keep_modarr_running() {
+    let mut a = app(Size::new(FULL.width, 3000.0));
+    let id = iced::window::Id::unique();
+    let _ = a.update(Message::Open(Screen::Settings));
+    click(&mut a, "Keep running");
+    assert!(a.close_keeps);
+    let _ = a.update(Message::Close(id));
+    assert!(a.said.0.contains("still running"), "{}", a.said.0);
+    // The way out is on the same page.
+    screen(&a).click("Quit Modarr").unwrap();
+}
+
+/// A Confidential Twitch app needs its secret for every renewal. It is kept like Google's.
+#[test]
+fn a_twitch_client_secret_is_kept_in_the_vault() {
+    let mut a = app(FULL);
+    assert!(!a.has_twitch_secret());
+    let _ = a.update(Message::Open(Screen::Settings));
+    let _ = a.update(Message::Edit(Field::TwitchSecret, "  s3cret ".into()));
+    let _ = a.update(Message::Open(Screen::Chat));
+    assert!(a.has_twitch_secret());
+    assert!(a.fields.twitch_secret.is_empty(), "not left in the box");
+}

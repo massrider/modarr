@@ -25,8 +25,16 @@ key=${MODARR_KEY:-$HOME/.config/modarr/update-key.pem}
 [ -r "$key" ] || { echo "The signing key is not at $key. Not released."; exit 1; }
 if gh release view "v$version" --repo $repo >/dev/null 2>&1; then echo "v$version is already out. Raise the version in Cargo.toml."; exit 1; fi
 # The tag must point at exactly the code that was built, or nobody can check the download.
-git fetch -q origin
+git fetch -q --tags origin
 [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$(git rev-parse '@{u}')" ] || { echo "Commit and push everything first."; exit 1; }
+# One line of history: a nightly holds all of the stable release under it, and a stable release holds every
+# nightly before it, so nothing on Nightly is ever missing from the next Stable.
+if $nightly; then
+    git merge-base --is-ancestor "$stable" HEAD || { echo "This is not built on $stable. Not released."; exit 1; }
+else
+    last=$(gh release list --repo $repo --exclude-drafts --limit 200 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease) | .tagName' | sort -V -r | head -n 1)
+    [ -z "$last" ] || git merge-base --is-ancestor "$last" HEAD || { echo "The nightly $last is not in this. Not released."; exit 1; }
+fi
 ./check.sh test
 ./check.sh windows
 exe=target/win/x86_64-pc-windows-gnu/release/modarr-desktop.exe

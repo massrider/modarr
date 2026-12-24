@@ -531,7 +531,7 @@ async fn only_a_dead_renewal_code_throws_the_sign_in_away() {
         if is_dead { assert!(failure.message.contains("Sign in again"), "{}", failure.message); continue; }
         let why = body["message"].as_str().or(body["error"].as_str()).unwrap();
         assert!(failure.message.contains(why), "{}", failure.message);
-        assert_eq!(platform == Platform::Twitch, failure.message.contains("Public"), "{}", failure.message);
+        assert_eq!(platform == Platform::Twitch, failure.message.contains("client secret in Settings"), "{}", failure.message);
     }
 }
 

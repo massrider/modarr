@@ -177,7 +177,11 @@ impl Auth {
         if status == 400 || status == 401 {
             let why = json["message"].as_str().or(json["error_description"].as_str()).or(json["error"].as_str()).unwrap_or("no reason given");
             // Twitch renews without a secret only for apps of the Public type.
-            let hint = if self.platform == Platform::Twitch { " Check that your Twitch app's client type is Public." } else { "" };
+            let hint = match (self.platform, &self.client_secret) {
+                (Platform::Twitch, None) => " If your Twitch app's client type is Confidential, enter its client secret in Settings.",
+                (Platform::Twitch, Some(_)) => " Check the client secret in Settings.",
+                _ => "",
+            };
             return Err(Failure { status: Some(401), message: format!("{name} would not renew the sign-in ({status}): {why}.{hint}"), unsure: false });
         }
         let Some(access) = json["access_token"].as_str().filter(|_| status == 200) else {

@@ -47,6 +47,8 @@ Windows may show a "Windows protected your PC" message because the app isn't sig
 - Light, dark, or the same as Windows
 - Themes you can make and share: colours, and the font and size of the chat
 - Small window that can stay on top of your game
+- Starts with Windows if you like, and can keep running on the taskbar when you close the window
+- A sound and a flashing taskbar button when a channel goes live
 - One-click updates, installed only if they are signed by Modarr's maker
 
 <div align="center">
@@ -71,6 +73,8 @@ Open **Settings** and enter the channel you moderate. What else you need depends
 1. Open the [Twitch developer console](https://dev.twitch.tv/console/apps) and click **Register Your Application**. Twitch asks for two-factor authentication first.
 2. Enter a name nobody else uses, set the redirect URL to `http://localhost`, pick any category and choose the client type **Public**.
 3. Copy the client ID into Modarr and click **Sign in to Twitch**.
+
+Already made an app of the type **Confidential**? Enter its client secret in Modarr as well. Without it, Twitch refuses to renew the sign-in every few hours.
 
 ### YouTube
 

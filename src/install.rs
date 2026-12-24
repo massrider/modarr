@@ -1,5 +1,6 @@
 //! Making Modarr a normal Windows app: its own folder, the Start menu (which is what Windows Search
 //! looks through) and the list of installed apps. For this person only, so it needs no administrator.
+use crate::app::MINIMIZED;
 use crate::model::{Failure, Outcome};
 use crate::update::{VERSION, WAIT};
 use std::{ffi::c_void, fs, os::windows::process::CommandExt, path::{Path, PathBuf}, process::Command};
@@ -8,8 +9,9 @@ use windows::{
         Foundation::ERROR_FILE_NOT_FOUND,
         System::{
             Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile},
-            Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegDeleteTreeW, RegSetKeyValueW},
+            Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW},
         },
+        Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT},
         UI::{
             Shell::{FOLDERID_LocalAppData, FOLDERID_Programs, FOLDERID_System, IShellLinkW, KF_FLAG_CREATE, SHGetKnownFolderPath, ShellLink},
             WindowsAndMessaging::{IDCANCEL, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MessageBoxW},
@@ -21,6 +23,9 @@ use windows::{
 /// What Windows starts Modarr with when someone uninstalls it.
 pub const UNINSTALL: &str = "--uninstall";
 const LISTED_AS: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Modarr");
+/// What Windows starts when this person signs in.
+const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+
 const NO_WINDOW: u32 = 0x0800_0000;
 
 fn failed(e: impl std::fmt::Display) -> Failure { Failure::new(format!("Windows did not allow it: {e}")) }
@@ -76,6 +81,30 @@ fn add_shortcut(exe: &Path, at: &Path) -> windows::core::Result<()> {
     }
 }
 
+fn put_text(key: PCWSTR, name: PCWSTR, value: &str) -> windows::core::Result<()> {
+    let data: Vec<u8> = value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    // SAFETY: the length is that of the data, and Windows copies it.
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ.0, Some(data.as_ptr().cast()), data.len() as u32) }.ok()
+}
+
+pub fn starts_with_windows() -> bool {
+    // SAFETY: only asks whether the value is there; nothing is read into memory.
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("Modarr"), RRF_RT_REG_SZ, None, None, None) }.is_ok()
+}
+pub fn start_with_windows(on: bool) -> Outcome<()> {
+    if on { return put_text(RUN, w!("Modarr"), &format!("\"{}\" {MINIMIZED}", std::env::current_exe().map_err(failed)?.display())).map_err(failed); }
+    // SAFETY: a plain call with fixed text.
+    let gone = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Modarr")) };
+    if gone != ERROR_FILE_NOT_FOUND { gone.ok().map_err(failed)?; }
+    Ok(())
+}
+
+/// Windows' own notification sound, as the person has set it. Returns at once.
+pub fn chime() {
+    // SAFETY: fixed text; ASYNC makes Windows copy what it needs.
+    let _ = unsafe { PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
+}
+
 /// Puts Modarr in Settings > Apps. Done at every start as well, because an update changes the version.
 fn list(exe: &Path) -> windows::core::Result<()> {
     let put = |name: PCWSTR, kind: REG_VALUE_TYPE, data: &[u8]| {
@@ -95,7 +124,11 @@ fn list(exe: &Path) -> windows::core::Result<()> {
     number(w!("NoModify"), 1)?;
     number(w!("NoRepair"), 1)
 }
-pub fn refresh() { if is_installed() && let Ok(exe) = std::env::current_exe() { let _ = list(&exe); } }
+pub fn refresh() {
+    if is_installed() && let Ok(exe) = std::env::current_exe() { let _ = list(&exe); }
+    // Installing moves the .exe, so what starts with Windows follows it.
+    if starts_with_windows() { let _ = start_with_windows(true); }
+}
 
 /// A message on its own, for when Modarr cannot start.
 pub fn tell(words: &str) {
@@ -111,7 +144,7 @@ fn ask(words: &str, style: MESSAGEBOX_STYLE) -> windows::Win32::UI::WindowsAndMe
 /// Asks what may go, then removes it. `forget` deletes the history, the settings and the sign-ins.
 pub fn uninstall(is_running: bool, forget: impl FnOnce() -> Outcome<()>) {
     if !is_installed() { return; }
-    if is_running { ask("Modarr is still open. Close it, then uninstall it again.", MB_ICONINFORMATION); return; }
+    if is_running { ask("Modarr is still open. Quit it (Settings > Quit Modarr), then uninstall it again.", MB_ICONINFORMATION); return; }
     let answer = ask("Also delete your chat history, notes, settings and sign-ins from this PC?\n\nYes: delete everything\nNo: remove only the app, and keep them for next time\nCancel: keep Modarr",
         MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
     if answer == IDCANCEL { return; }
@@ -124,6 +157,7 @@ fn remove() -> Outcome<()> {
     // SAFETY: a plain call with fixed text.
     let gone = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, LISTED_AS) };
     if gone != ERROR_FILE_NOT_FOUND { gone.ok().map_err(failed)?; }
+    start_with_windows(false)?;
     // A program cannot delete itself while it runs, so Windows does it a moment later. The command holds
     // no paths, so nothing in someone's user name can change what it does, and it removes only our files.
     // It works from the folder above, since a folder that is in use cannot be removed.

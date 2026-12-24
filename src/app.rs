@@ -14,6 +14,10 @@ use std::{hash::{Hash, Hasher}, sync::Arc, time::{Duration, Instant}};
 
 /// The name it has in Windows Credential Manager.
 pub const GOOGLE_SECRET: &str = "google-secret";
+/// Only an app of the Confidential type has one, and Twitch wants it for each renewal.
+pub const TWITCH_SECRET: &str = "twitch-secret";
+/// What Windows starts Modarr with at sign-in.
+pub const MINIMIZED: &str = "--minimized";
 pub const HOLD: Duration = Duration::from_millis(700);
 const MAX_ROWS: usize = 300;
 const LOOK_FOR_UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
@@ -45,7 +49,7 @@ impl Brightness {
     pub fn name(self) -> &'static str { match self { Self::Light => "Light", Self::Dark => "Dark", Self::System => "System" } }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Field { TwitchChannel, TwitchId, YouTubeChannel, GoogleId, GoogleSecret }
+pub enum Field { TwitchChannel, TwitchId, TwitchSecret, YouTubeChannel, GoogleId, GoogleSecret }
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -62,7 +66,13 @@ pub enum Message {
     LookForUpdate(bool), Newest(bool, update::Channel, Outcome<Option<Release>>), Update, Updated(Outcome<std::path::PathBuf>),
     /// Closing, by the window's own button or to start a new version. `Leave` comes once no sign-in is
     /// being renewed, and starts the new version (where it is, and which) if there is one.
-    Close, Leave(Option<(std::path::PathBuf, String)>),
+    Close(window::Id), Leave(Option<(std::path::PathBuf, String)>),
+    /// Quit Modarr in Settings: the one way out when closing the window keeps it running.
+    Quit,
+    /// What the window's close button does: true keeps Modarr running, minimized on the taskbar.
+    CloseKeeps(bool), StartWithWindows(bool),
+    /// A sound and a flashing taskbar button when a channel goes from offline to live.
+    LiveAlert(bool),
     /// Whether updates install by themselves. One that did is used from the next start, or after Restart.
     AutoUpdate(bool), Channel(update::Channel), AutoInstalled(Release, Outcome<std::path::PathBuf>), Restart,
     Install, Installed(Outcome<()>),
@@ -152,7 +162,7 @@ impl ChatTab {
 #[derive(Default)]
 pub struct Person { pub messages: Vec<Chat>, pub notes: Vec<Note>, pub actions: Vec<Logged>, pub restriction: Option<Logged> }
 
-pub struct Fields { pub twitch_id: String, pub google_id: String, pub google_secret: String }
+pub struct Fields { pub twitch_id: String, pub twitch_secret: String, pub google_id: String, pub google_secret: String }
 
 pub struct App {
     store: Store,
@@ -205,6 +215,14 @@ pub struct App {
     pub icon: iced::widget::image::Handle,
     /// Opens a page in the browser. Tests swap it out.
     pub browse: fn(&str),
+    pub close_keeps: bool,
+    /// Read from Windows, which keeps the list of what starts with it.
+    pub starts_with_windows: bool,
+    pub live_alert: bool,
+    /// Started by Windows at sign-in, so the window goes to the taskbar as soon as it is open.
+    pub start_minimized: bool,
+    /// Plays Windows' notification sound. Tests swap it out.
+    pub chime: fn(),
 }
 
 /// What the person should know about a theme: the theme loads as it was made, even when it is hard to read.
@@ -235,7 +253,7 @@ fn listen_youtube(w: &YouTubeWatch) -> impl iced::futures::Stream<Item = Event> 
 impl App {
     pub fn new(store: Store, vault: Arc<dyn Vault>, problem: Option<String>) -> Self {
         let saved = |name: &str| store.get(name).unwrap_or_default();
-        let fields = Fields { twitch_id: saved("twitchClientId"), google_id: saved("googleClientId"), google_secret: String::new() };
+        let fields = Fields { twitch_id: saved("twitchClientId"), twitch_secret: String::new(), google_id: saved("googleClientId"), google_secret: String::new() };
         let twitch_auth = Arc::new(twitch_app(&fields.twitch_id, &vault));
         let youtube_auth = Arc::new(google(&fields.google_id, &vault));
         let accounts = Platform::ALL.map(|p| Account { name: crate::auth::saved_name(&*vault, p), signing: None });
@@ -249,6 +267,7 @@ impl App {
         let units = if quota["day"] == youtube::quota_day() { quota["used"].as_u64().unwrap_or(0) as u32 } else { 0 };
         let first = store.get("opened").is_none();
         let auto_update = store.get("autoUpdate").as_deref() == Some("1");
+        let (close_keeps, live_alert) = (store.get("closeKeeps").as_deref() == Some("1"), store.get("liveAlert").as_deref() == Some("1"));
         let channel = update::Channel::ALL.into_iter().find(|c| store.get("updateChannel").as_deref() == Some(c.name())).unwrap_or(update::Channel::Stable);
         let look = Look::ALL.into_iter().find(|l| store.get("theme").as_deref() == Some(l.name())).unwrap_or(Look::Minimal);
         let motion = Motion::ALL.into_iter().find(|m| store.get("emotes").as_deref() == Some(m.name())).unwrap_or(Motion::Moving);
@@ -265,6 +284,7 @@ impl App {
             screen: if first { Screen::Settings } else { Screen::Chat }, look, skin_note: note(&skin), iced_theme: skin.iced(), skin, skins, brightness, system_light: false, emotes: Emotes::new(motion), find: None, draft: String::new(),
             said: Default::default(), failed: problem.into_iter().collect(), fields, units, update: Update::Unknown, auto_update, channel, can_install: can_install(),
             icon: iced::widget::image::Handle::from_rgba(64, 64, crate::ICON.to_vec()), browse: |url| { let _ = open::that_detached(url); },
+            close_keeps, starts_with_windows: starts_with_windows(), live_alert, start_minimized: false, chime,
         };
         for i in 0..app.tabs.len() { for platform in Platform::ALL { app.connect(i, platform); } }
         app.emotes.show(app.tabs[open].ids.clone());
@@ -292,6 +312,7 @@ impl App {
     pub fn is_small(&self) -> bool { self.size.width < SIDE_PANEL_FROM }
     pub fn is_first_open(&self) -> bool { self.store.get("opened").is_none() }
     pub fn has_google_secret(&self) -> bool { self.youtube_auth.client_secret.is_some() }
+    pub fn has_twitch_secret(&self) -> bool { self.twitch_auth.client_secret.is_some() }
 
     /// Rows must not move while someone is about to click. The small window opens its buttons inside the chat.
     fn holding_still(&self) -> bool { self.pointing || (self.is_small() && self.selected.is_some()) }
@@ -403,16 +424,23 @@ impl App {
             Field::TwitchId => ("twitchClientId", &mut self.fields.twitch_id), Field::GoogleId => ("googleClientId", &mut self.fields.google_id),
             // Saved when it is whole, by `use_typed`: half a secret must not replace a good one.
             Field::GoogleSecret => { self.fields.google_secret = text; return; }
+            Field::TwitchSecret => { self.fields.twitch_secret = text; return; }
         };
         *box_ = text;
         let saved = self.store.set(name, box_.trim());
         self.kept(saved);
     }
 
-    /// Starts using the IDs and the secret that were typed.
+    /// Starts using the IDs and the secrets that were typed.
     fn use_typed(&mut self) -> Outcome<()> {
         let (twitch, google_id, secret) = (self.fields.twitch_id.trim(), self.fields.google_id.trim(), self.fields.google_secret.trim().to_owned());
-        if twitch != self.twitch_auth.client_id { self.twitch_auth = Arc::new(twitch_app(twitch, &self.vault)); for t in &mut self.tabs { t.connected[0].clear(); } }
+        let twitch_secret = self.fields.twitch_secret.trim().to_owned();
+        if !twitch_secret.is_empty() { self.vault.save(TWITCH_SECRET, Some(&twitch_secret))?; }
+        if !twitch_secret.is_empty() || twitch != self.twitch_auth.client_id {
+            self.twitch_auth = Arc::new(twitch_app(twitch, &self.vault));
+            for t in &mut self.tabs { t.connected[0].clear(); }
+        }
+        self.fields.twitch_secret.clear();
         if !secret.is_empty() { self.vault.save(GOOGLE_SECRET, Some(&secret))?; }
         if !secret.is_empty() || google_id != self.youtube_auth.client_id {
             self.youtube_auth = Arc::new(google(google_id, &self.vault));
@@ -722,7 +750,11 @@ impl App {
         match message {
             Message::Fonts => {}
             // A connection that was replaced can still have a message on the way.
-            Message::Net(source, event) => if let Some(i) = self.tab_of(&source) { self.on_event(i, event); },
+            Message::Net(source, event) => if let Some(i) = self.tab_of(&source) {
+                let went_live = self.went_live(i, &event);
+                self.on_event(i, event);
+                if let Some(news) = went_live { return self.alert(news); }
+            },
             Message::Dismiss => self.failed.clear(),
             Message::Resized(size) => { self.size = size; self.release(); }
             Message::Point(on) => { self.pointing = on; self.release(); }
@@ -817,7 +849,11 @@ impl App {
             Message::SystemTheme(mode) => { self.system_light = mode == iced::theme::Mode::Light; self.rebright(); }
             Message::Motion(motion) => { self.emotes.motion = motion; self.emotes.stale = true; let saved = self.store.set("emotes", motion.name()); self.kept(saved); }
             Message::Emotes(arrived) => { let hold = self.holding_still(); self.emotes.arrive(arrived, hold); }
-            Message::Opened(id) => return window::scale_factor(id).map(Message::Scale),
+            Message::Opened(id) => {
+                let scale = window::scale_factor(id).map(Message::Scale);
+                if std::mem::take(&mut self.start_minimized) { return Task::batch([scale, window::minimize(id, true)]); }
+                return scale;
+            }
             Message::Scale(scale) => self.emotes.rescale(scale),
             Message::Draft(text) => self.draft = text,
             Message::Send => return self.send(),
@@ -894,7 +930,25 @@ impl App {
                 if let Err(e) = self.use_typed() { self.warn(e.message); return Task::none(); }
                 return self.leave(Some((exe, version)));
             },
-            Message::Close => return self.leave(None),
+            Message::Close(id) if self.close_keeps => {
+                self.say("Modarr is still running, on the taskbar. To quit it, use Quit Modarr in Settings.");
+                return window::minimize(id, true);
+            }
+            Message::Close(_) | Message::Quit => return self.leave(None),
+            Message::CloseKeeps(on) => {
+                self.close_keeps = on;
+                let saved = self.store.set("closeKeeps", if on { "1" } else { "0" });
+                self.kept(saved);
+            }
+            Message::LiveAlert(on) => {
+                self.live_alert = on;
+                let saved = self.store.set("liveAlert", if on { "1" } else { "0" });
+                self.kept(saved);
+            }
+            Message::StartWithWindows(on) => match start_with_windows(on) {
+                Ok(()) => self.starts_with_windows = on,
+                Err(e) => self.warn(format!("Could not change whether Modarr starts with Windows. {}", e.message)),
+            },
             Message::Leave(None) => return iced::exit(),
             Message::Leave(Some((exe, version))) => match update::start(&exe, &version) {
                 Ok(()) => return iced::exit(),
@@ -935,7 +989,7 @@ impl App {
             twitch,
             time::every(LOOK_FOR_UPDATE_EVERY).map(|_| Message::LookForUpdate(false)),
             iced::system::theme_changes().map(Message::SystemTheme),
-            window::close_requests().map(|_| Message::Close),
+            window::close_requests().map(Message::Close),
             window::resize_events().map(|(_, size)| Message::Resized(size)), keys, hold,
             // Emotes are drawn at the exact size of the screen's pixels.
             window::events().filter_map(|(id, event)| match event { window::Event::Opened { .. } | window::Event::Rescaled(_) => Some(Message::Opened(id)), _ => None }),
@@ -948,6 +1002,21 @@ impl App {
         self.current().chat.iter().filter(move |c| !self.link(c.platform).hidden
             && (find.is_empty() || c.user_name.to_lowercase().contains(&find) || c.text.to_lowercase().contains(&find)))
     }
+    /// What to say when this event is a channel going live: from offline, not from just connecting,
+    /// so that opening Modarr while a stream is on stays quiet.
+    fn went_live(&self, i: usize, event: &Event) -> Option<String> {
+        let Event::Status { platform, state: State::Live, .. } = event else { return None };
+        let tab = &self.tabs[i];
+        matches!(tab.links[*platform as usize].state, State::Offline | State::Waiting)
+            .then(|| format!("{} is live on {}.", tab.rooms[*platform as usize].channel, platform.name()))
+    }
+    fn alert(&mut self, news: String) -> Task<Message> {
+        if !self.live_alert { return Task::none(); }
+        self.say(news);
+        (self.chime)();
+        // Flashes the taskbar button until Modarr is looked at. Nothing happens if it already is.
+        window::latest().and_then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational)))
+    }
     pub fn can_lift(&self, a: &Logged) -> bool {
         let holds = self.person.restriction.as_ref().is_some_and(|r| r.id == a.id);
         // YouTube cannot end a timeout early, and lifts a ban only by the ID it gave when Modarr made it.
@@ -959,12 +1028,26 @@ impl App {
 fn can_install() -> bool { !crate::install::is_installed() }
 #[cfg(windows)]
 fn install() -> Outcome<()> { crate::install::install_and_start() }
+#[cfg(windows)]
+fn starts_with_windows() -> bool { crate::install::starts_with_windows() }
+#[cfg(windows)]
+fn start_with_windows(on: bool) -> Outcome<()> { crate::install::start_with_windows(on) }
+#[cfg(windows)]
+fn chime() { crate::install::chime() }
+#[cfg(not(windows))]
+fn starts_with_windows() -> bool { false }
+#[cfg(not(windows))]
+fn start_with_windows(_: bool) -> Outcome<()> { Err(Failure::new("Only Windows has this.")) }
+#[cfg(not(windows))]
+fn chime() {}
 #[cfg(not(windows))]
 fn can_install() -> bool { false }
 #[cfg(not(windows))]
 fn install() -> Outcome<()> { Err(Failure::new("Only Windows has this.")) }
 
-pub fn twitch_app(id: &str, vault: &Arc<dyn Vault>) -> Auth { Auth::new(Platform::Twitch, "https://id.twitch.tv/oauth2/token", id.trim(), None, vault.clone()) }
+pub fn twitch_app(id: &str, vault: &Arc<dyn Vault>) -> Auth {
+    Auth::new(Platform::Twitch, "https://id.twitch.tv/oauth2/token", id.trim(), vault.load(TWITCH_SECRET), vault.clone())
+}
 pub fn google(id: &str, vault: &Arc<dyn Vault>) -> Auth {
     Auth::new(Platform::YouTube, "https://oauth2.googleapis.com/token", id, vault.load(GOOGLE_SECRET), vault.clone())
 }

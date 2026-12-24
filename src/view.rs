@@ -331,11 +331,16 @@ fn settings(app: &App) -> El<'_> {
     let youtube = section(app, Platform::YouTube, "youtube.com/@name", Field::YouTubeChannel, app.typed(Platform::YouTube),
         if app.account(Platform::YouTube).name.is_some() { format!("Enough left today for about {left} bans or timeouts. This counts only what this app used.") }
         else { "Chat works without signing in. Sign in to delete, time out and ban.".into() });
+    // A Public app, the type the guide says to make, has none.
+    let twitch_secret = if app.has_twitch_secret() { "Saved. Enter a new one to replace it." } else { "Only for a Confidential app" };
     let secret = if app.has_google_secret() { "Saved. Enter a new one to replace it." } else { "Needed once, to sign in" };
     let twitch_app = column![
         text("Your Twitch app").font(BOLD),
         text("Twitch wants to know which app is asking. How to make one: github.com/massrider/modarr").size(14).color(pal().muted),
-        labelled("Client ID", input("Client ID", &app.fields.twitch_id).on_input(|t| Message::Edit(Field::TwitchId, t)).on_submit(Message::Connect(Platform::Twitch)).into()),
+        row![
+            labelled("Client ID", input("Client ID", &app.fields.twitch_id).on_input(|t| Message::Edit(Field::TwitchId, t)).on_submit(Message::Connect(Platform::Twitch)).into()),
+            labelled("Client secret", input(twitch_secret, &app.fields.twitch_secret).secure(true).on_input(|t| Message::Edit(Field::TwitchSecret, t)).into()),
+        ].spacing(12),
     ].spacing(8);
     let google = column![
         text("Your Google app").font(BOLD),
@@ -351,10 +356,17 @@ fn settings(app: &App) -> El<'_> {
         [("Ask first", !app.auto_update, Message::AutoUpdate(false)), ("Automatic", app.auto_update, Message::AutoUpdate(true))]);
     let channel = choice("Update channel", "Stable bundles changes into bigger releases. Nightly gets each small change as soon as it is out. Going back to Stable waits for the next stable release.".into(), pal().muted,
         crate::update::Channel::ALL.map(|c| (c.name(), app.channel == c, Message::Channel(c))));
-    let about = row![text(format!("Modarr {VERSION}")).color(pal().muted), space().width(Fill), update(app)].align_y(Center);
+    let closing = choice("Closing the window", "Keep running puts Modarr on the taskbar, where it keeps reading chat. Quit it with the button below.".into(), pal().muted,
+        [("Quit", !app.close_keeps, Message::CloseKeeps(false)), ("Keep running", app.close_keeps, Message::CloseKeeps(true))]);
+    let startup = choice("Start with Windows", "Opens on the taskbar when you sign in to Windows.".into(), pal().muted,
+        [("Off", !app.starts_with_windows, Message::StartWithWindows(false)), ("On", app.starts_with_windows, Message::StartWithWindows(true))]);
+    let alert = choice("Go-live alert", "Windows' notification sound and a flashing taskbar button when a channel goes live.".into(), pal().muted,
+        [("Off", !app.live_alert, Message::LiveAlert(false)), ("Sound and flash", app.live_alert, Message::LiveAlert(true))]);
+    let quit = button(text("Quit Modarr").font(BOLD)).padding([9, 18]).style(control).on_press(Message::Quit);
+    let about = row![text(format!("Modarr {VERSION}")).color(pal().muted), space().width(Fill), update(app), quit].spacing(12).align_y(Center);
     // The channel boxes are the open tab's.
     let which = (app.tabs.len() > 1).then(|| text(format!("Channels of tab {} of {}: {}", app.open + 1, app.tabs.len(), app.current().name())).font(BOLD));
-    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(light).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(updates).push(channel).push(about).spacing(22).max_width(760);
+    let page = column![row![title, space().width(Fill), done].align_y(Center)].push(failed(app, tool)).push(install).push(layout).push(theme).push(light).push(emotes).push(rule()).push(which).push(twitch).push(twitch_app).push(rule()).push(youtube).push(google).push(rule()).push(closing).push(startup).push(alert).push(rule()).push(updates).push(channel).push(about).spacing(22).max_width(760);
     scrollable(container(page).padding(28).center_x(Fill)).width(Fill).height(Fill).into()
 }
 
